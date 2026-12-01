@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest an improvement or new capability for Deck Assist
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like Deck Assist to do?
+      description: Describe your idea in plain language.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why would this help while playing on Steam Deck?
+      placeholder: "e.g., Makes it easier to read answers or trigger voice faster..."

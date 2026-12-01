@@ -1,0 +1,22 @@
+# Privacy & Security Architecture
+
+Deck Assist is designed so Steam Deck owners remain in complete control of their credentials, audio, and screen context.
+
+## 1. Local Credential Storage
+- Your Gemini API key is stored locally on your Steam Deck at `~/homebrew/settings/deck-assist/settings.json` using atomic temporary writes and `0600` owner-only file permissions.
+- The key is never returned in plaintext to the UI (only a masked preview such as `AIza••••wxyz`) and is sent to Google Gemini strictly via the `x-goog-api-key` HTTP header on REST calls.
+- Removing the key deletes it from `settings.json` immediately.
+
+## 2. Direct-to-Google Communication
+- All voice transcription and question answering calls go directly from your Steam Deck to `https://generativelanguage.googleapis.com` over TLS.
+- No intermediate analytics, telemetry, or third-party proxy servers are used.
+
+## 3. Ephemeral Voice & Screen Vision Handling
+- **Voice Audio**: Captured temporarily during an active recording, trimmed/normalized in memory, sent to Gemini for transcription/answering, and deleted immediately afterward.
+- **Screen Vision**: Only triggers when enabled **and** when your question requires visual context (unless disabled in preferences). Captured frames live briefly in memory (max 30 seconds TTL) and are discarded as soon as the response completes.
+
+## 4. Ephemeral Wi-Fi Key Setup Server
+- Only runs while **Wi-Fi Key Setup (QR)** is active.
+- Protected by a cryptographically random 6-digit PIN verified with `hmac.compare_digest`.
+- Locks out and shuts down automatically after **8 invalid PIN attempts**, upon saving a verified key, or after a **5-minute** timeout.
+- Serves responses with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and a strict `Content-Security-Policy`.

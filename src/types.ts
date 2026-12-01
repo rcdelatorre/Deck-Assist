@@ -1,0 +1,102 @@
+export const STYLE_OPTION_INFO = [
+  {
+    value: "concise",
+    label: "Concise HUD",
+    shortDesc: "Brief 1–2 sentence HUD callouts & next action",
+    detail: "Brief 1–2 sentence callouts focused on the fastest next action while playing.",
+  },
+  {
+    value: "tactical",
+    label: "Tactical",
+    shortDesc: "Combat timings, counters, builds & stamina tips",
+    detail: "Focuses on parry/dodge timings, stamina management, optimal counters, and build synergies.",
+  },
+  {
+    value: "lore",
+    label: "Lore & Secrets",
+    shortDesc: "Gameplay advice blended with world lore & secrets",
+    detail: "Blends practical guidance with world history, character lore, and hidden clues.",
+  },
+] as const;
+
+export const SPOILER_OPTION_INFO = [
+  {
+    value: "strict",
+    label: "Strict (No Spoilers)",
+    shortDesc: "Subtle hints only; hides bosses, names & plot twists",
+    detail: "Gives gentle hints only. Never reveals boss names, late-game items, endings, or plot twists.",
+  },
+  {
+    value: "balanced",
+    label: "Balanced",
+    shortDesc: "Clear gameplay help while hiding major story spoilers",
+    detail: "Answers combat and puzzle questions directly while keeping major story reveals hidden.",
+  },
+  {
+    value: "full",
+    label: "Full Walkthrough",
+    shortDesc: "Unredacted walkthroughs, names & exact routes",
+    detail: "Provides complete, unredacted answers including exact names, locations, secrets, and story details.",
+  },
+] as const;
+
+export interface TipData {
+  title: string;
+  tip: string;
+  actionCue: string;
+  category: string;
+  contextScope?: string;
+  usedVision?: boolean;
+  gameTitle?: string;
+  transcript?: string;
+}
+
+export interface ActiveGameInfo {
+  title: string;
+  appid: number;
+  is_game: boolean;
+  source?: string;
+  playtimeHours?: number;
+  recentPlaytimeHours?: number;
+  achievementsUnlocked?: number;
+  achievementsTotal?: number;
+  recentAchievements?: string[];
+  installedDlcs?: string[];
+  richPresence?: string;
+  deckVerified?: string;
+  protonVersion?: string;
+  controllerLayout?: string;
+  cloudStatus?: string;
+  performance?: {
+    fpsLimit?: number;
+    refreshHz?: number;
+    tdpWatts?: number;
+    scalingFilter?: string;
+    batteryPct?: number;
+    powerDrawWatts?: number;
+    apuTempC?: number;
+    fanRpm?: number;
+    freeStorageGb?: number;
+    hardwareModel?: string;
+  };
+}
+
+export interface WifiInfo {
+  active: boolean;
+  url: string;
+  pin: string;
+  qr_rows: string[];
+}
+
+export interface VoiceStatePayload {
+  state: "idle" | "recording" | "thinking";
+  seq?: number;
+  backend: string;
+  live_transcript?: string;
+  mic_level?: number;
+  gate_threshold?: number;
+  speech_detected?: boolean;
+  transcript: string;
+  tipData: TipData | null;
+  error: string;
+}

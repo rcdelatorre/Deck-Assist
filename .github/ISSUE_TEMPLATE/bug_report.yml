@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a problem on Steam Deck (Gaming Mode or Desktop Mode)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in what you can—no technical knowledge required.
+  - type: input
+    id: steam_deck_model
+    attributes:
+      label: Steam Deck Model & SteamOS Version
+      placeholder: "e.g., Steam Deck OLED, SteamOS 3.6"
+    validations:
+      required: false
+  - type: input
+    id: plugin_version
+    attributes:
+      label: Deck Assist Version
+      placeholder: "e.g., v1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Tell us what you tried to do and what went wrong.
+      placeholder: "I pressed Ask Gemini by Voice while playing..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open game '...'
+        2. Press ••• -> Deck Assist -> Ask Gemini by Voice
+        3. Observe error '...'
+  - type: checkboxes
+    id: settings_used
+    attributes:
+      label: Which features were active?
+      options:
+        - label: Screen Vision Context was ON
+        - label: Issue occurred during Wi-Fi Key Setup (QR)
+        - label: Issue occurred while scrolling with D-Pad / Joystick

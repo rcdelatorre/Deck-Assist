@@ -1,0 +1,16 @@
+{
+  "name": "Deck Assist",
+  "author": "Deck Assist Contributors",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "ai",
+      "gemini",
+      "voice",
+      "assistant"
+    ],
+    "description": "Voice-first Gemini gaming assistant inside Decky Loader's Quick Access Menu with QR-code Wi-Fi key setup.",
+    "image": "https://raw.githubusercontent.com/rcdelatorre/Deck-Assist/main/assets/store-banner.png"
+  }
+}
