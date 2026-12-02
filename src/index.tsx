@@ -23,10 +23,13 @@ import {
   getVoiceState,
   getWifiReceiverStatus,
   prepareWebVoiceAssist,
+  prewarmLiveWs,
+  pushWebLivePcm,
   resetNativeVoiceCapture,
   saveAndVerifyApiKey,
   saveSettings,
   startNativeVoiceCapture,
+  startWebLiveStream,
   startWifiKeyReceiver,
   stopAndTranscribeNative,
   stopWifiKeyReceiver,
@@ -41,7 +44,7 @@ import {
   TipData,
   WifiInfo,
 } from "./types";
-import { calcGateThreshold, encodeWav16kBase64 } from "./utils/audio";
+import { calcGateThreshold, encodePcm16Base64, encodeWav16kBase64 } from "./utils/audio";
 import {
   focusElementInside,
   getScrollParent,
@@ -109,6 +112,11 @@ function QuickAccessSettings() {
   const webPreviewBusyRef = useRef<boolean>(false);
   const webPreviewLastChunksRef = useRef<number>(0);
   const webSpeechRecRef = useRef<{ stop: () => void } | null>(null);
+  const webPendingLiveChunksRef = useRef<Float32Array[]>([]);
+  const webPendingLiveSamplesRef = useRef<number>(0);
+  const webLiveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const webLiveStreamActiveRef = useRef<boolean>(false);
+  const webWsConnectedRef = useRef<boolean>(false);
   const scrollTimerRef = useRef<number | null>(null);
   const focusTimersRef = useRef<number[]>([]);
   const smartScrollTimersRef = useRef<number[]>([]);
@@ -116,6 +124,8 @@ function QuickAccessSettings() {
   const lastAutoScrolledIdRef = useRef<string | null>(null);
   const lastFocusIdRef = useRef<string | null>(globalLastFocusedId);
   const visionPeekRef = useRef<boolean>(false);
+  const voicePollInflightRef = useRef<boolean>(false);
+  const voiceActionEpochRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
 
   const isQuickAccessVisible = typeof useQuickAccessVisible === "function" ? useQuickAccessVisible() : true;
@@ -302,8 +312,12 @@ function QuickAccessSettings() {
   }, []);
 
   const syncVoiceState = useCallback(() => {
+    if (voicePollInflightRef.current) return;
+    const reqEpoch = voiceActionEpochRef.current;
+    voicePollInflightRef.current = true;
     getVoiceState()
       .then((vs) => {
+        if (!mountedRef.current || reqEpoch !== voiceActionEpochRef.current) return;
         const seq = Number(vs.seq || 0);
         if (vs.backend) setVoiceBackend(vs.backend);
         if (vs.state === "recording") {
@@ -366,7 +380,10 @@ function QuickAccessSettings() {
           initialVoiceHydratedRef.current = true;
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        voicePollInflightRef.current = false;
+      });
   }, [scrollResponseIntoView]);
 
   const refreshActiveGame = useCallback(async (): Promise<ActiveGameInfo> => {
@@ -404,6 +421,12 @@ function QuickAccessSettings() {
       scheduleFocusRestore();
     }
   }, [isQuickAccessVisible, refreshActiveGame, scheduleFocusRestore]);
+
+  useEffect(() => {
+    if (isQuickAccessVisible && settings?.has_api_key && voiceState === "idle") {
+      void prewarmLiveWs().catch(() => {});
+    }
+  }, [isQuickAccessVisible, settings?.has_api_key, voiceState]);
 
   useEffect(() => {
     if (wifiInfo?.active) {
@@ -514,7 +537,7 @@ function QuickAccessSettings() {
       recordingModeRef.current !== "none" ||
       globalVoiceState !== "idle";
     if (!shouldPoll) return;
-    const intervalMs = voiceState === "recording" ? 120 : voiceState === "thinking" ? 450 : 900;
+    const intervalMs = voiceState === "recording" ? 50 : voiceState === "thinking" ? 350 : 900;
     const pollId = window.setInterval(() => {
       if (recordingModeRef.current !== "web") {
         syncVoiceState();
@@ -549,6 +572,10 @@ function QuickAccessSettings() {
     }
     webPreviewBusyRef.current = false;
     webPreviewLastChunksRef.current = 0;
+    webPendingLiveChunksRef.current = [];
+    webPendingLiveSamplesRef.current = 0;
+    webLiveStreamActiveRef.current = false;
+    webWsConnectedRef.current = false;
     if (webSpeechRecRef.current) {
       const rec = webSpeechRecRef.current as any;
       rec.onresult = null;
@@ -641,6 +668,7 @@ function QuickAccessSettings() {
   const stopAndSendVoice = useCallback(async () => {
     const mode = recordingModeRef.current;
     if (mode === "none" && voiceState !== "recording" && globalRecordingMode === "none") return;
+    voiceActionEpochRef.current += 1;
     stopWebLiveHelpers();
     const capturedPreview = liveTranscriptRef.current.trim();
     setPendingTranscript(capturedPreview);
@@ -658,41 +686,43 @@ function QuickAccessSettings() {
     setResponseError(null);
     scrollResponseIntoView();
 
-    const resolvedGame = await refreshActiveGame();
-    const activeGameTitle = resolvedGame.is_game ? resolvedGame.title : "";
-    const gameContextJson = JSON.stringify(resolvedGame);
     const currentSens = Number(settingsRef.current?.mic_sensitivity ?? 75);
-    const currentGate = calcGateThreshold(currentSens);
     const visionEnabled = Boolean(settingsRef.current?.screen_vision_enabled ?? true);
+    const cachedIsGame = Boolean(activeGameRef.current?.is_game);
 
-    let stage1: {
+    const gamePromise = refreshActiveGame();
+    let stage1Promise: Promise<{
       ok?: boolean;
       transcript?: string;
       needs_vision?: boolean;
       needs_audio_fallback?: boolean;
       error?: string;
-    };
+    }>;
 
     if (mode === "web") {
       const chunks = chunksRef.current.slice();
       const rate = audioCtxRef.current?.sampleRate || 48000;
       cleanupWebAudio();
       const { base64, maxWindowLevel, peakLevel } = encodeWav16kBase64(chunks, rate, currentSens);
-      if (!capturedPreview && maxWindowLevel < currentGate && peakLevel < currentGate + 12) {
+      if (!capturedPreview && maxWindowLevel < 2 && peakLevel < 3) {
         globalVoiceState = "idle";
         setVoiceState("idle");
         setPendingTranscript("");
         setThinkingStatus("");
-        const errText = `Audio stayed below your ${currentGate}% sensitivity gate (${Math.max(maxWindowLevel, peakLevel)}% peak). Raise Mic Sensitivity or speak closer.`;
+        const errText = `No microphone audio detected (${Math.max(maxWindowLevel, peakLevel)}% peak). Check SteamOS mic input or raise Mic Sensitivity.`;
         globalResponseError = errText;
         setResponseError(errText);
         scrollResponseIntoView();
         return;
       }
-      stage1 = await prepareWebVoiceAssist(base64, "audio/wav", capturedPreview, Boolean(resolvedGame.is_game));
+      stage1Promise = prepareWebVoiceAssist(base64, "audio/wav", capturedPreview, cachedIsGame);
     } else {
-      stage1 = await stopAndTranscribeNative(Boolean(resolvedGame.is_game));
+      stage1Promise = stopAndTranscribeNative(cachedIsGame);
     }
+
+    const [resolvedGame, stage1] = await Promise.all([gamePromise, stage1Promise]);
+    const activeGameTitle = resolvedGame.is_game ? resolvedGame.title : "";
+    const gameContextJson = JSON.stringify(resolvedGame);
 
     if (!stage1?.ok || stage1.error) {
       globalVoiceState = "idle";
@@ -768,6 +798,9 @@ function QuickAccessSettings() {
       globalResponseError = errMsg;
       setResponseError(errMsg);
     }
+    if (settingsRef.current?.has_api_key) {
+      void prewarmLiveWs().catch(() => {});
+    }
     scrollResponseIntoView();
   }, [voiceState, cleanupWebAudio, refreshActiveGame, scrollResponseIntoView, stopWebLiveHelpers, captureUnobstructedScreenViaPeek]);
 
@@ -804,6 +837,7 @@ function QuickAccessSettings() {
       return;
     }
 
+    voiceActionEpochRef.current += 1;
     globalResponseError = null;
     setResponseError(null);
     setPendingTranscript("");
@@ -816,6 +850,7 @@ function QuickAccessSettings() {
     try {
       const nativeRes = await startNativeVoiceCapture(true);
       if (nativeRes.ok) {
+        voiceActionEpochRef.current += 1;
         recordingModeRef.current = "native";
         globalRecordingMode = "native";
         globalVoiceState = "recording";
@@ -845,9 +880,18 @@ function QuickAccessSettings() {
       const gain = ctx.createGain();
       gain.gain.value = 0;
       const maxWebSamples = (ctx.sampleRate || 48000) * 25;
+      const sampleRateNow = ctx.sampleRate || 48000;
+      const liveBatchSamples = Math.max(512, Math.floor(sampleRateNow * 0.085));
+      const recEpoch = voiceActionEpochRef.current;
       chunksRef.current = [];
       chunkSamplesRef.current = 0;
       webPreviewLastChunksRef.current = 0;
+      webPendingLiveChunksRef.current = [];
+      webPendingLiveSamplesRef.current = 0;
+      webLiveChainRef.current = Promise.resolve();
+      webLiveStreamActiveRef.current = false;
+      webWsConnectedRef.current = false;
+
       proc.onaudioprocess = (e) => {
         if (recordingModeRef.current === "web" && mountedRef.current) {
           const input = e.inputBuffer.getChannelData(0);
@@ -866,6 +910,45 @@ function QuickAccessSettings() {
           const activeGate = calcGateThreshold(activeSens);
           setMicLevel(lvl);
           if (lvl >= activeGate) setSpeechDetected(true);
+
+          webPendingLiveChunksRef.current.push(copy);
+          webPendingLiveSamplesRef.current += copy.length;
+          if (webPendingLiveSamplesRef.current >= liveBatchSamples) {
+            const batch = webPendingLiveChunksRef.current;
+            webPendingLiveChunksRef.current = [];
+            webPendingLiveSamplesRef.current = 0;
+            const pcmB64 = encodePcm16Base64(batch, sampleRateNow);
+            if (pcmB64) {
+              webLiveChainRef.current = webLiveChainRef.current
+                .then(() => {
+                  if (
+                    recordingModeRef.current !== "web" ||
+                    !mountedRef.current ||
+                    recEpoch !== voiceActionEpochRef.current
+                  ) {
+                    return;
+                  }
+                  return pushWebLivePcm(pcmB64).then((r) => {
+                    if (
+                      recordingModeRef.current !== "web" ||
+                      !mountedRef.current ||
+                      recEpoch !== voiceActionEpochRef.current
+                    ) {
+                      return;
+                    }
+                    if (typeof r?.ws_connected === "boolean") {
+                      webWsConnectedRef.current = r.ws_connected;
+                    }
+                    const clean = (r?.live_transcript || "").trim();
+                    if (clean && clean !== liveTranscriptRef.current) {
+                      liveTranscriptRef.current = clean;
+                      setLiveTranscript(clean);
+                    }
+                  });
+                })
+                .catch(() => {});
+            }
+          }
         }
       };
       src.connect(proc);
@@ -881,24 +964,35 @@ function QuickAccessSettings() {
       setVoiceBackend("webaudio");
       setVoiceState("recording");
 
+      void startWebLiveStream()
+        .then((r) => {
+          if (mountedRef.current && recordingModeRef.current === "web") {
+            webLiveStreamActiveRef.current = Boolean(r?.ok);
+          }
+        })
+        .catch(() => {
+          webLiveStreamActiveRef.current = false;
+        });
+
       attachWebSpeechRecognition();
 
       webPreviewTimerRef.current = window.setInterval(() => {
-        if (recordingModeRef.current !== "web" || webPreviewBusyRef.current) return;
-        if (chunksRef.current.length <= webPreviewLastChunksRef.current + 8) return;
+        if (recordingModeRef.current !== "web" || webPreviewBusyRef.current || webWsConnectedRef.current) return;
+        if (chunksRef.current.length < 16 || chunksRef.current.length < webPreviewLastChunksRef.current + 12) return;
         webPreviewLastChunksRef.current = chunksRef.current.length;
         webPreviewBusyRef.current = true;
         const rate = audioCtxRef.current?.sampleRate || 48000;
         const activeSens = Number(settingsRef.current?.mic_sensitivity ?? 75);
         const activeGate = calcGateThreshold(activeSens);
-        const { base64, maxWindowLevel, peakLevel } = encodeWav16kBase64(chunksRef.current.slice(-500), rate, activeSens);
-        if (maxWindowLevel < activeGate && peakLevel < activeGate + 12) {
+        const { base64, maxWindowLevel, peakLevel } = encodeWav16kBase64(chunksRef.current.slice(-300), rate, activeSens);
+        const softFloor = Math.max(2, Math.floor(activeGate / 2));
+        if (maxWindowLevel < softFloor && peakLevel < softFloor + 4) {
           webPreviewBusyRef.current = false;
           return;
         }
         transcribeLivePreview(base64, "audio/wav")
           .then((r) => {
-            if (recordingModeRef.current !== "web") return;
+            if (recordingModeRef.current !== "web" || webWsConnectedRef.current) return;
             const clean = (r?.transcript || "").trim();
             if (clean) {
               liveTranscriptRef.current = clean;
@@ -909,7 +1003,7 @@ function QuickAccessSettings() {
           .finally(() => {
             webPreviewBusyRef.current = false;
           });
-      }, 500);
+      }, 320);
 
       scrollResponseIntoView();
     } catch {
@@ -924,6 +1018,7 @@ function QuickAccessSettings() {
     if (voiceState !== "recording" && recordingModeRef.current === "none" && globalRecordingMode === "none") {
       return;
     }
+    voiceActionEpochRef.current += 1;
     globalResponseError = null;
     setResponseError(null);
     liveTranscriptRef.current = "";
@@ -933,14 +1028,25 @@ function QuickAccessSettings() {
 
     if (recordingModeRef.current === "web") {
       chunksRef.current = [];
+      chunkSamplesRef.current = 0;
       webPreviewLastChunksRef.current = 0;
       webPreviewBusyRef.current = false;
+      webPendingLiveChunksRef.current = [];
+      webPendingLiveSamplesRef.current = 0;
+      webWsConnectedRef.current = false;
       if (webSpeechRecRef.current) {
         try {
           webSpeechRecRef.current.stop();
         } catch {}
         webSpeechRecRef.current = null;
       }
+      void startWebLiveStream()
+        .then((r) => {
+          if (mountedRef.current && recordingModeRef.current === "web") {
+            webLiveStreamActiveRef.current = Boolean(r?.ok);
+          }
+        })
+        .catch(() => {});
       attachWebSpeechRecognition();
       scrollResponseIntoView();
       return;
@@ -948,6 +1054,7 @@ function QuickAccessSettings() {
 
     try {
       const res = await resetNativeVoiceCapture();
+      voiceActionEpochRef.current += 1;
       if (!res.ok) {
         const errMsg = res.error || "Unable to reset microphone capture.";
         globalResponseError = errMsg;
@@ -1376,7 +1483,7 @@ function QuickAccessSettings() {
                         width: `${Math.min(100, Math.max(0, micLevel))}%`,
                         height: "100%",
                         background: liveTranscript || speechDetected || micLevel >= gateThreshold ? "#34D399" : "#38BDF8",
-                        transition: "width 80ms linear",
+                        transition: "width 40ms linear",
                       }}
                     />
                     <div

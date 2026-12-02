@@ -6,7 +6,9 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
 import secrets
+import socket
 import ssl
 import struct
 import threading
@@ -20,12 +22,30 @@ from .steam_context import format_telemetry_lines, is_non_game_title
 TIP_RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
-        "title": {"type": "STRING"},
-        "tip": {"type": "STRING"},
-        "actionCue": {"type": "STRING"},
-        "category": {"type": "STRING"},
-        "contextScope": {"type": "STRING"},
-        "needsScreen": {"type": "BOOLEAN"},
+        "title": {
+            "type": "STRING",
+            "description": "Short 2 to 6 word title directly summarizing the user question.",
+        },
+        "tip": {
+            "type": "STRING",
+            "description": "Direct, helpful, accurate answer to the exact user question following the active Style and Spoiler Policy.",
+        },
+        "actionCue": {
+            "type": "STRING",
+            "description": "Brief key takeaway or next action (max 10 words).",
+        },
+        "category": {
+            "type": "STRING",
+            "description": "One of: Answer, Overview, Lore, Combat, Exploration, Build, Mechanics, Navigation, SteamOS, General.",
+        },
+        "contextScope": {
+            "type": "STRING",
+            "description": 'Set to "game" if the question is about the active game, or "general" if about SteamOS/hardware, a different game, or general topic.',
+        },
+        "needsScreen": {
+            "type": "BOOLEAN",
+            "description": "Set true ONLY when no screen image is attached yet AND seeing the current screen is required to answer accurately; otherwise false.",
+        },
     },
     "required": ["title", "tip", "actionCue", "category", "contextScope"],
 }
@@ -33,13 +53,34 @@ TIP_RESPONSE_SCHEMA = {
 VOICE_RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
-        "transcript": {"type": "STRING"},
-        "title": {"type": "STRING"},
-        "tip": {"type": "STRING"},
-        "actionCue": {"type": "STRING"},
-        "category": {"type": "STRING"},
-        "contextScope": {"type": "STRING"},
-        "needsScreen": {"type": "BOOLEAN"},
+        "transcript": {
+            "type": "STRING",
+            "description": 'Exact verbatim words spoken by the player in the audio clip, or "[inaudible]" if silent or unclear.',
+        },
+        "title": {
+            "type": "STRING",
+            "description": "Short 2 to 6 word title directly summarizing the user question.",
+        },
+        "tip": {
+            "type": "STRING",
+            "description": "Direct, accurate answer to the exact spoken question following the active Style and Spoiler Policy.",
+        },
+        "actionCue": {
+            "type": "STRING",
+            "description": "Brief key takeaway or next action (max 10 words).",
+        },
+        "category": {
+            "type": "STRING",
+            "description": "One of: Answer, Overview, Lore, Combat, Exploration, Build, Mechanics, Navigation, SteamOS, General.",
+        },
+        "contextScope": {
+            "type": "STRING",
+            "description": 'Set to "game" if the question is about the active game, or "general" if about SteamOS/hardware, a different game, or general topic.',
+        },
+        "needsScreen": {
+            "type": "BOOLEAN",
+            "description": "Set true ONLY when no screen image is attached yet AND seeing the current screen is required to answer accurately; otherwise false.",
+        },
     },
     "required": ["transcript", "title", "tip", "actionCue", "category", "contextScope"],
 }
@@ -86,43 +127,62 @@ def normalize_profile_fields(profile: dict) -> None:
     profile["assistant_style"] = style if style in ("concise", "tactical", "lore") else "concise"
 
 
+def _has_http_code(err_msg: str, codes: tuple) -> bool:
+    pat = r"(?:^|[\s\x22\x27:(\[])(?:http\s+)?(?:" + "|".join(str(c) for c in codes) + r")(?=\s|$|[,.:;)\]}])"
+    return bool(re.search(pat, str(err_msg or ""), re.IGNORECASE))
+
+
 def is_auth_error(err_msg: str) -> bool:
-    lower = err_msg.lower()
-    return any(
-        tok in lower
-        for tok in ("api_key_invalid", "permission_denied", "http 401", "http 403", " 401", " 403")
+    lower = str(err_msg or "").lower()
+    return (
+        any(tok in lower for tok in ("api_key_invalid", "permission_denied", "unauthenticated"))
+        or _has_http_code(err_msg, (401, 403))
+    )
+
+
+def is_quota_error(err_msg: str) -> bool:
+    lower = str(err_msg or "").lower()
+    return (
+        any(tok in lower for tok in ("resource_exhausted", "quota exceeded", "rate limit", "rate-limit"))
+        or _has_http_code(err_msg, (429,))
     )
 
 
 def is_transient_error(err_msg: str) -> bool:
-    lower = err_msg.lower()
-    return any(
-        tok in lower
-        for tok in (
-            "503",
-            "unavailable",
-            "high demand",
-            "overloaded",
-            "429",
-            "resource_exhausted",
-            "timeout",
-            "timed out",
-            "500",
-            "502",
-            "504",
-            "connection reset",
-            "temporarily",
+    lower = str(err_msg or "").lower()
+    return (
+        any(
+            tok in lower
+            for tok in (
+                "unavailable",
+                "high demand",
+                "overloaded",
+                "internal",
+                "resource_exhausted",
+                "quota exceeded",
+                "rate limit",
+                "empty response",
+                "no candidates",
+                "timeout",
+                "timed out",
+                "connection reset",
+                "remotedisconnected",
+                "broken pipe",
+                "temporarily",
+                "try again later",
+            )
         )
+        or _has_http_code(err_msg, (429, 500, 502, 503, 504))
     )
 
 
 def format_gemini_error(err_msg: str) -> str:
-    lower = err_msg.lower()
-    if any(tok in lower for tok in ("api_key_invalid", "permission_denied", "http 401", "http 403")):
+    lower = str(err_msg or "").lower()
+    if is_auth_error(err_msg):
         return "Gemini API key was rejected. Check or replace your key in Gemini API Key settings."
-    if "503" in lower or "unavailable" in lower or "high demand" in lower or "overloaded" in lower:
+    if "unavailable" in lower or "high demand" in lower or "overloaded" in lower or _has_http_code(err_msg, (503,)):
         return "Gemini servers are temporarily busy (HTTP 503). Please try asking again in a few seconds."
-    if "429" in lower or "resource_exhausted" in lower:
+    if is_quota_error(err_msg):
         return "Gemini rate limit reached (HTTP 429). Wait a few seconds and try again."
     if "timeout" in lower or "timed out" in lower:
         return "Gemini request timed out. Check Wi-Fi and try again."
@@ -245,6 +305,18 @@ def build_system_instruction(
     return "\n".join(line for line in lines if line)
 
 
+def strip_json_fences(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if txt.startswith("```"):
+        lines = txt.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        txt = "\n".join(lines).strip()
+    return txt
+
+
 def normalize_tip(
     raw: str,
     game_title: str = "",
@@ -253,7 +325,7 @@ def normalize_tip(
 ) -> dict:
     default_scope = "game" if is_game else "general"
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(strip_json_fences(raw))
         if isinstance(parsed, dict):
             raw_scope = str(parsed.get("contextScope") or "").strip().lower()
             scope = raw_scope if raw_scope in ("game", "general") else default_scope
@@ -294,11 +366,14 @@ def ws_pack_frame(opcode: int, payload: bytes) -> bytes:
         header.append(0x80 | 127)
         header.extend(struct.pack("!Q", length))
     header.extend(mask_key)
-    masked = bytes(payload[i] ^ mask_key[i & 3] for i in range(length))
-    return bytes(header) + masked
+    if length == 0:
+        return bytes(header)
+    full_mask = (mask_key * ((length + 3) // 4))[:length]
+    masked_int = int.from_bytes(payload, "big") ^ int.from_bytes(full_mask, "big")
+    return bytes(header) + masked_int.to_bytes(length, "big")
 
 
-async def ws_read_message(reader) -> tuple:
+async def ws_read_message(reader, on_ping=None) -> tuple:
     buf = bytearray()
     msg_opcode = None
     while True:
@@ -316,8 +391,14 @@ async def ws_read_message(reader) -> tuple:
         payload = await reader.readexactly(length) if length > 0 else b""
         if masked:
             payload = bytes(payload[i] ^ mask_key[i & 3] for i in range(length))
-        if opcode in (0x8, 0x9, 0xA):
-            return (opcode, payload)
+        if opcode == 0x8:
+            return (0x8, payload)
+        if opcode in (0x9, 0xA):
+            if msg_opcode is None:
+                return (opcode, payload)
+            if opcode == 0x9 and on_ping is not None:
+                await on_ping(payload)
+            continue
         if msg_opcode is None:
             msg_opcode = opcode
         buf.extend(payload)
@@ -325,54 +406,155 @@ async def ws_read_message(reader) -> tuple:
             return (msg_opcode, bytes(buf))
 
 
+def pick_preferred_error(errors: list) -> Exception:
+    if not errors:
+        return RuntimeError("All Gemini models failed")
+    for exc in errors:
+        if is_auth_error(str(exc)):
+            return exc
+    # When primary hit 429 quota and fallback ran afterward, prefer the fallback's non-429 error (e.g. 503 or timeout)
+    # so transient retries continue on the healthy fallback and users see the true fallback status.
+    non_quota = [exc for exc in errors if not is_quota_error(str(exc))]
+    for exc in non_quota:
+        low = str(exc).lower()
+        if "503" in low or "unavailable" in low or "high demand" in low or "timeout" in low or "timed out" in low:
+            return exc
+    if non_quota:
+        return non_quota[-1]
+    return errors[-1]
+
+
 class GeminiClient:
-    """Thread-safe keep-alive HTTPS client with model cooldowns and hedged failover."""
+    """Thread-safe pooled keep-alive HTTPS client with adaptive multi-wave 503 & 429 failover."""
 
     def __init__(self, get_api_key_fn, logger=None):
         self._get_api_key = get_api_key_fn
         self._logger = logger
         self.ssl_context = build_ssl_context()
         self._https_lock = threading.Lock()
-        self._https_conn = None
+        self._idle_conns: list = []
         self._model_cooldown_until: dict = {}
+        self._model_quota_until: dict = {}
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="gemini-http"
+        )
 
     def close(self) -> None:
         with self._https_lock:
-            conn = self._https_conn
-            self._https_conn = None
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            conns = [c for c, _ in self._idle_conns]
+            self._idle_conns.clear()
+        for conn in conns:
+            self._close_conn_quiet(conn)
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_conn_quiet(conn) -> None:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _acquire_conn(self, timeout_sec: float):
+        now = time.monotonic()
+        reused = None
+        stale = []
+        with self._https_lock:
+            while self._idle_conns:
+                cand, ts = self._idle_conns.pop()
+                if (now - ts) <= 45.0 and getattr(cand, "sock", None) is not None:
+                    reused = cand
+                    break
+                stale.append(cand)
+        for s in stale:
+            self._close_conn_quiet(s)
+        if reused is not None:
+            try:
+                if reused.sock is not None:
+                    reused.sock.settimeout(timeout_sec)
+                return reused
+            except Exception:
+                self._close_conn_quiet(reused)
+        conn = http.client.HTTPSConnection(
+            "generativelanguage.googleapis.com",
+            timeout=timeout_sec,
+            context=self.ssl_context,
+        )
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
+        return conn
+
+    def _release_conn(self, conn) -> None:
+        if conn is None or getattr(conn, "sock", None) is None:
+            self._close_conn_quiet(conn)
+            return
+        dropped = None
+        with self._https_lock:
+            if len(self._idle_conns) >= 4:
+                dropped, _ = self._idle_conns.pop(0)
+            self._idle_conns.append((conn, time.monotonic()))
+        if dropped is not None:
+            self._close_conn_quiet(dropped)
+
+    def warm_https_connection(self) -> bool:
+        try:
+            with self._https_lock:
+                has_warm = any((time.monotonic() - ts) <= 30.0 for _, ts in self._idle_conns)
+            if has_warm:
+                return True
+            conn = self._acquire_conn(3.5)
+            self._release_conn(conn)
+            return True
+        except Exception:
+            return False
 
     def clear_cooldowns(self) -> None:
         self._model_cooldown_until.clear()
+        self._model_quota_until.clear()
 
     def is_model_on_cooldown(self, model: str) -> bool:
-        return self._model_cooldown_until.get(model, 0.0) > time.monotonic()
+        now = time.monotonic()
+        return (
+            self._model_cooldown_until.get(model, 0.0) > now
+            or self._model_quota_until.get(model, 0.0) > now
+        )
 
     def clear_model_cooldown(self, model: str) -> None:
         self._model_cooldown_until.pop(model, None)
+        self._model_quota_until.pop(model, None)
 
     def _prune_model_cooldowns(self, now: float) -> None:
-        expired = [m for m, exp in self._model_cooldown_until.items() if exp <= now]
-        for m in expired:
-            self._model_cooldown_until.pop(m, None)
+        for store in (self._model_cooldown_until, self._model_quota_until):
+            expired = [m for m, exp in store.items() if exp <= now]
+            for m in expired:
+                store.pop(m, None)
 
     def ordered_models(self, candidates: tuple) -> list:
         now = time.monotonic()
         self._prune_model_cooldowns(now)
+        # Skip quota-exhausted models completely when at least one non-quota model remains;
+        # otherwise fall back cleanly to all candidates so quota resets are detected automatically.
+        non_quota = [m for m in candidates if self._model_quota_until.get(m, 0.0) <= now]
+        pool = non_quota if non_quota else list(candidates)
         return sorted(
-            candidates,
+            pool,
             key=lambda m: 1 if self._model_cooldown_until.get(m, 0.0) > now else 0,
         )
 
     def mark_model_cooldown(self, model: str, err_msg: str) -> None:
         now = time.monotonic()
         self._prune_model_cooldowns(now)
-        if is_transient_error(err_msg):
-            self._model_cooldown_until[model] = now + 90.0
+        if is_quota_error(err_msg):
+            self._model_quota_until[model] = now + 180.0
+        elif is_transient_error(err_msg):
+            self._model_cooldown_until[model] = now + 15.0
 
     def verify_api_key_sync(self, candidate: str) -> dict:
         clean = candidate.strip()
@@ -397,7 +579,7 @@ class GeminiClient:
             return {"ok": False, "error": f"Unable to reach Google Gemini API: {exc}"}
         return {"ok": False, "error": "Unexpected response verifying Gemini API key."}
 
-    def _https_post_json(self, path: str, api_key: str, payload: dict, timeout_sec: float = 12.0) -> dict:
+    def _https_post_json(self, path: str, api_key: str, payload: dict, timeout_sec: float = 10.0) -> dict:
         body_bytes = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -405,35 +587,23 @@ class GeminiClient:
             "Connection": "keep-alive",
             "x-goog-api-key": api_key,
         }
-        with self._https_lock:
-            for attempt in range(2):
-                conn = self._https_conn
-                try:
-                    if conn is None:
-                        conn = http.client.HTTPSConnection(
-                            "generativelanguage.googleapis.com",
-                            timeout=timeout_sec,
-                            context=self.ssl_context,
-                        )
-                        self._https_conn = conn
-                    elif conn.sock is not None:
-                        conn.sock.settimeout(timeout_sec)
-                    conn.request("POST", path, body=body_bytes, headers=headers)
-                    resp = conn.getresponse()
-                    raw = resp.read()
-                    if resp.status >= 400:
-                        err_text = raw.decode("utf-8", errors="ignore")
-                        raise RuntimeError(f"Gemini HTTP {resp.status}: {err_text[:180]}")
-                    return json.loads(raw.decode("utf-8"))
-                except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError):
-                    try:
-                        if self._https_conn is not None:
-                            self._https_conn.close()
-                    except Exception:
-                        pass
-                    self._https_conn = None
-                    if attempt == 1:
-                        raise
+        for attempt in range(2):
+            conn = None
+            try:
+                conn = self._acquire_conn(timeout_sec)
+                conn.request("POST", path, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    self._close_conn_quiet(conn)
+                    err_text = raw.decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"Gemini HTTP {resp.status}: {err_text[:220]}")
+                self._release_conn(conn)
+                return json.loads(raw.decode("utf-8"))
+            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError):
+                self._close_conn_quiet(conn)
+                if attempt == 1:
+                    raise
         raise RuntimeError("HTTPS keep-alive request failed")
 
     def call_single_model_once(
@@ -443,7 +613,7 @@ class GeminiClient:
         system_instruction: str = "",
         json_mode: bool = False,
         response_schema: dict = None,
-        timeout_sec: float = 12.0,
+        timeout_sec: float = 10.0,
     ) -> str:
         api_key = self._get_api_key()
         if not api_key:
@@ -458,9 +628,14 @@ class GeminiClient:
             gen_cfg["responseSchema"] = response_schema or TIP_RESPONSE_SCHEMA
         if model == "gemini-4-hydrogen":
             gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+        elif model == "gemini-3.1-flash-lite":
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
         if gen_cfg:
             payload["generationConfig"] = gen_cfg
-        body = self._https_post_json(path, api_key, payload, timeout_sec=timeout_sec)
+        try:
+            body = self._https_post_json(path, api_key, payload, timeout_sec=timeout_sec)
+        except Exception as exc:
+            raise RuntimeError(f"[{model}] {exc}") from exc
         candidates = body.get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini returned no candidates")
@@ -470,6 +645,105 @@ class GeminiClient:
             raise RuntimeError("Gemini returned empty response")
         return text_out
 
+    def _race_models_staggered(
+        self,
+        ordered: list,
+        parts: list,
+        system_instruction: str,
+        json_mode: bool,
+        active_schema: dict,
+        timeout_sec: float,
+        stagger_sec: float,
+    ) -> str:
+        if len(ordered) <= 1:
+            model = ordered[0]
+            try:
+                out = self.call_single_model_once(
+                    model, parts, system_instruction, json_mode, active_schema, timeout_sec=timeout_sec
+                )
+                self.clear_model_cooldown(model)
+                return out
+            except Exception as exc:
+                self.mark_model_cooldown(model, str(exc))
+                raise
+
+        errors = []
+        futures = {}
+        first_model = ordered[0]
+        futures[
+            self._executor.submit(
+                self.call_single_model_once,
+                first_model,
+                parts,
+                system_instruction,
+                json_mode,
+                active_schema,
+                timeout_sec,
+            )
+        ] = first_model
+
+        if stagger_sec <= 0.0:
+            for m in ordered[1:]:
+                futures[
+                    self._executor.submit(
+                        self.call_single_model_once,
+                        m,
+                        parts,
+                        system_instruction,
+                        json_mode,
+                        active_schema,
+                        timeout_sec,
+                    )
+                ] = m
+        else:
+            done, _ = concurrent.futures.wait(futures.keys(), timeout=stagger_sec)
+            if done:
+                first_fut = next(iter(done))
+                try:
+                    out = first_fut.result()
+                    self.clear_model_cooldown(first_model)
+                    return out
+                except Exception as exc:
+                    msg = str(exc)
+                    if is_auth_error(msg):
+                        raise RuntimeError(format_gemini_error(msg))
+                    self.mark_model_cooldown(first_model, msg)
+                    errors.append(exc)
+                    if self._logger is not None:
+                        self._logger.warning(f"Model {first_model} failed ({msg}), switching immediately to fallback")
+                    futures.pop(first_fut, None)
+            for m in ordered[1:]:
+                futures[
+                    self._executor.submit(
+                        self.call_single_model_once,
+                        m,
+                        parts,
+                        system_instruction,
+                        json_mode,
+                        active_schema,
+                        timeout_sec,
+                    )
+                ] = m
+
+        for fut in concurrent.futures.as_completed(futures):
+            model = futures[fut]
+            try:
+                out = fut.result()
+                self.clear_model_cooldown(model)
+                for other_fut in futures:
+                    if other_fut is not fut and not other_fut.done():
+                        other_fut.cancel()
+                return out
+            except Exception as exc:
+                msg = str(exc)
+                if is_auth_error(msg):
+                    raise RuntimeError(format_gemini_error(msg))
+                self.mark_model_cooldown(model, msg)
+                errors.append(exc)
+                if self._logger is not None:
+                    self._logger.warning(f"Model {model} failed ({msg})")
+        raise pick_preferred_error(errors)
+
     def call_model_sync(
         self,
         parts: list,
@@ -477,67 +751,71 @@ class GeminiClient:
         json_mode: bool = False,
         models: tuple = ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
         response_schema: dict = None,
-        timeout_sec: float = 9.5,
+        timeout_sec: float = 10.0,
     ) -> str:
         last_err = None
         active_schema = response_schema or TIP_RESPONSE_SCHEMA
-        ordered = self.ordered_models(models)
+        started_at = time.monotonic()
+        total_budget = 24.0
         saw_transient = False
+        saw_all_quota = False
+        base_timeout = max(float(timeout_sec or 10.0), 10.0)
 
-        # Round 1: Try ordered healthy models sequentially
-        for model in ordered:
+        # Wave 1 gives healthiest primary (gemini-4-hydrogen) a 2.0s lead for accuracy without doubling quota;
+        # On 429/503 it switches immediately to gemini-3.1-flash-lite with full 10-11.5s headroom;
+        # Subsequent waves skip quota-exhausted models and retry active fallback cleanly on transient 503/timeout.
+        # If the active fallback also hits transient 503s across Waves 0-1, Waves 2+ expand across all candidates.
+        wave_cfgs = (
+            (2.0, base_timeout, 0.0),
+            (0.0, 10.5, 0.25),
+            (0.0, 10.5, 0.50),
+            (0.0, 11.0, 0.85),
+            (0.0, 11.0, 1.30),
+            (0.0, 11.5, 1.80),
+            (0.0, 11.5, 2.40),
+            (0.0, 11.5, 3.00),
+        )
+
+        for idx, (stagger_sec, cap_timeout, delay_sec) in enumerate(wave_cfgs):
+            if idx > 0:
+                if not saw_transient:
+                    break
+                if saw_all_quota and idx >= 2:
+                    break
+                elapsed = time.monotonic() - started_at
+                if elapsed + delay_sec + 2.0 > total_budget:
+                    break
+                time.sleep(delay_sec + (secrets.randbelow(160) / 1000.0))
+
+            remaining = total_budget - (time.monotonic() - started_at)
+            if remaining < 2.0:
+                break
+            ordered = self.ordered_models(models)
+            if idx >= 2 and len(ordered) < len(models) and not saw_all_quota:
+                ordered = ordered + [m for m in models if m not in ordered]
+            if not ordered:
+                break
+            per_call_timeout = min(cap_timeout, max(2.5, remaining))
+            eff_stagger = stagger_sec if len(ordered) > 1 else 0.0
             try:
-                out = self.call_single_model_once(
-                    model,
+                return self._race_models_staggered(
+                    ordered,
                     parts,
                     system_instruction,
                     json_mode,
                     active_schema,
-                    timeout_sec=timeout_sec,
+                    per_call_timeout,
+                    eff_stagger,
                 )
-                self.clear_model_cooldown(model)
-                return out
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
                 if is_auth_error(msg):
                     raise RuntimeError(format_gemini_error(msg))
-                if is_transient_error(msg):
-                    saw_transient = True
-                    self.mark_model_cooldown(model, msg)
-                if self._logger is not None:
-                    self._logger.warning(f"Model {model} failed ({msg}), trying next")
-
-        # Round 2: Hedged parallel race on transient errors
-        if saw_transient and len(ordered) > 0:
-            time.sleep(0.30)
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(ordered))
-            try:
-                futures = {
-                    executor.submit(
-                        self.call_single_model_once,
-                        model,
-                        parts,
-                        system_instruction,
-                        json_mode,
-                        active_schema,
-                        timeout_sec + 3.0,
-                    ): model
-                    for model in ordered
-                }
-                for fut in concurrent.futures.as_completed(futures):
-                    model = futures[fut]
-                    try:
-                        out = fut.result()
-                        self.clear_model_cooldown(model)
-                        return out
-                    except Exception as exc:
-                        last_err = exc
-                        msg = str(exc)
-                        if is_auth_error(msg):
-                            raise RuntimeError(format_gemini_error(msg))
-                        self.mark_model_cooldown(model, msg)
-            finally:
-                executor.shutdown(wait=False, cancel_futures=True)
+                saw_transient = is_transient_error(msg)
+                now_mono = time.monotonic()
+                saw_all_quota = all(
+                    self._model_quota_until.get(m, 0.0) > now_mono for m in models
+                )
 
         raise RuntimeError(format_gemini_error(str(last_err or "All Gemini models failed")))

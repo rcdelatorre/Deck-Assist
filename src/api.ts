@@ -49,3 +49,12 @@ export const getVoiceState = callable<[], VoiceStatePayload>("get_voice_state");
 export const transcribeLivePreview = callable<[string, string], { ok?: boolean; transcript?: string }>(
   "transcribe_live_preview"
 );
+export const prewarmLiveWs = callable<
+  [],
+  { ok?: boolean; warm?: boolean; warming?: boolean; busy?: boolean }
+>("prewarm_live_ws");
+export const startWebLiveStream = callable<[], { ok?: boolean }>("start_web_live_stream");
+export const pushWebLivePcm = callable<
+  [string],
+  { ok?: boolean; live_transcript?: string; ws_connected?: boolean }
+>("push_web_live_pcm");

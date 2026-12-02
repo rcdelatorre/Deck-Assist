@@ -1,8 +1,12 @@
 import asyncio
 import base64
+import concurrent.futures
 import json
 import os
+import secrets
 import shutil
+import socket
+import struct
 import sys
 import tempfile
 import time
@@ -15,6 +19,7 @@ if os.path.isdir(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
 from deck_assist.audio_dsp import (
+    LivePcmGainSmoother,
     apply_mic_sensitivity_gain,
     clean_transcript_text,
     compute_pcm_level_and_speech,
@@ -26,6 +31,7 @@ from deck_assist.audio_dsp import (
     read_file_bytes_sync,
     read_pcm_slice_sync,
     resolve_audio_env,
+    scale_live_pcm_chunk,
     trim_pcm_silence,
 )
 from deck_assist.gemini_client import (
@@ -35,8 +41,12 @@ from deck_assist.gemini_client import (
     build_system_instruction,
     format_gemini_error,
     is_auth_error,
+    is_quota_error,
+    is_transient_error,
     normalize_profile_fields,
     normalize_tip,
+    pick_preferred_error,
+    strip_json_fences,
     ws_pack_frame,
     ws_read_message,
 )
@@ -68,6 +78,9 @@ class Plugin:
         self._decky_user = getattr(decky, "DECKY_USER", "")
         self._settings_lock = __import__("threading").Lock()
         self._gemini = GeminiClient(self._get_api_key, logger=decky.logger)
+        self._live_ws_host = "generativelanguage.googleapis.com"
+        self._live_ws_port = 443
+        self._live_ws_ssl = self._gemini.ssl_context
         self._steam = SteamContextResolver(self._decky_user)
         self._wifi = WifiKeyReceiver(
             save_and_verify_fn=self.save_and_verify_api_key,
@@ -78,10 +91,15 @@ class Plugin:
 
         self._voice_proc = None
         self._voice_pcm_path = ""
+        self._voice_is_pipe = False
+        self._voice_pcm_buf = bytearray()
         self._voice_backend = ""
         self._voice_lock = asyncio.Lock()
         self._voice_timeout_task = None
+        self._pcm_reader_task = None
         self._live_stt_task = None
+        self._ws_audio_queue = None
+        self._voice_new_audio_event = None
         self._screen_capture_task = None
         self._voice_screen_b64 = ""
         self._voice_screen_mime = ""
@@ -89,6 +107,10 @@ class Plugin:
         self._pending_voice_audio_b64 = ""
         self._pending_voice_audio_mime = "audio/wav"
         self._live_stt_inflight = False
+        self._ws_live_connected = False
+        self._prewarm_ws = None
+        self._prewarm_lock = asyncio.Lock()
+        self._prewarm_task = None
         self._voice_last_stt_bytes = 0
         self._voice_state = "idle"
         self._voice_seq = 0
@@ -136,6 +158,7 @@ class Plugin:
 
     async def _unload(self):
         await self._wifi.stop()
+        await self._close_prewarmed_ws()
         await self.cancel_native_voice_capture()
         await asyncio.to_thread(self._sweep_stale_temp_files, 0.0)
         self._gemini.close()
@@ -441,12 +464,13 @@ class Plugin:
     def _transcribe_audio_snapshot_sync(self, audio_b64: str, mime_type: str = "audio/wav") -> str:
         audio_part = {"inlineData": {"mimeType": mime_type, "data": audio_b64}}
         prompt_part = {
-            "text": 'Transcribe the spoken human words in this audio verbatim. Output only the spoken words, or "[inaudible]" if silent or unclear.'
+            "text": 'Transcribe spoken words verbatim. Output only spoken words, or "[inaudible]".'
         }
-        for model in self._gemini.ordered_models(("gemini-3.5-transcribe", "gemini-3.1-flash-lite")):
+        ordered = self._gemini.ordered_models(("gemini-3.5-transcribe", "gemini-3.1-flash-lite"))
+        for model in ordered:
             try:
                 raw = self._gemini.call_single_model_once(
-                    model, [audio_part, prompt_part], "", False, None, timeout_sec=6.0
+                    model, [audio_part, prompt_part], "", False, None, timeout_sec=4.0
                 )
                 self._gemini.clear_model_cooldown(model)
                 return clean_transcript_text(raw)
@@ -454,21 +478,76 @@ class Plugin:
                 msg = str(exc)
                 if is_auth_error(msg):
                     return ""
-                self._gemini.mark_model_cooldown(model, msg)
+                if is_transient_error(msg) and "timeout" not in msg.lower():
+                    self._gemini.mark_model_cooldown(model, msg)
+                decky.logger.warning(f"Live snapshot STT {model} failed: {msg}")
         return ""
 
-    async def _live_ws_stream(self) -> bool:
+    async def _pcm_pipe_reader_loop(self, proc) -> None:
+        if proc is None or proc.stdout is None:
+            return
+        total_read = 0
+        try:
+            while self._voice_state == "recording":
+                chunk = await proc.stdout.read(640)
+                if not chunk:
+                    if total_read == 0 and self._voice_state == "recording":
+                        err_txt = ""
+                        try:
+                            if proc.stderr is not None:
+                                err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.2)
+                                err_txt = err_bytes.decode("utf-8", errors="ignore").strip()
+                        except Exception:
+                            pass
+                        decky.logger.warning(f"Audio pipe {self._voice_backend} closed with 0 bytes: {err_txt[:160]}")
+                    break
+                if self._voice_state != "recording":
+                    break
+                total_read += len(chunk)
+                self._voice_pcm_buf.extend(chunk)
+                if len(self._voice_pcm_buf) > 640000:
+                    del self._voice_pcm_buf[:-640000]
+                tail = bytes(self._voice_pcm_buf[-1600:])
+                level, has_speech = compute_pcm_level_and_speech(tail, self._get_gate_threshold())
+                self._voice_live_level = level
+                if has_speech:
+                    self._voice_speech_detected = True
+                if self._ws_audio_queue is not None:
+                    if self._ws_audio_queue.full():
+                        try:
+                            self._ws_audio_queue.get_nowait()
+                        except Exception:
+                            pass
+                    try:
+                        self._ws_audio_queue.put_nowait(chunk)
+                    except Exception:
+                        pass
+                if self._voice_new_audio_event is not None:
+                    self._voice_new_audio_event.set()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            decky.logger.warning(f"PCM pipe reader stopped: {exc}")
+
+    async def _open_live_ws_connection(self, timeout_sec: float = 3.5):
         api_key = self._get_api_key()
         if not api_key:
-            return False
-        host = "generativelanguage.googleapis.com"
+            return None
+        host = self._live_ws_host
+        port = int(self._live_ws_port or 443)
         ws_path = f"/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={urllib.parse.quote(api_key)}"
         writer = None
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, 443, ssl=self._gemini.ssl_context),
-                timeout=4.0,
+                asyncio.open_connection(host, port, ssl=self._live_ws_ssl),
+                timeout=timeout_sec,
             )
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
             ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
             handshake = (
                 f"GET {ws_path} HTTP/1.1\r\n"
@@ -480,15 +559,18 @@ class Plugin:
             ).encode("ascii")
             writer.write(handshake)
             await writer.drain()
-            resp_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4.0)
-            if b" 101 " not in resp_head.split(b"\r\n", 1)[0]:
-                return False
+            resp_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout_sec)
+            status_line = resp_head.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+            if " 101 " not in status_line:
+                decky.logger.warning(f"Live WS upgrade rejected ({status_line})")
+                writer.close()
+                return None
 
             setup_msg = json.dumps({
                 "setup": {
                     "model": "models/gemini-3.5-transcribe-live",
                     "generationConfig": {"responseModalities": ["TEXT"]},
-                    "inputAudioTranscription": {},
+                    "inputAudioTranscription": {"languageCodes": []},
                 }
             }).encode("utf-8")
             writer.write(ws_pack_frame(0x1, setup_msg))
@@ -496,80 +578,233 @@ class Plugin:
 
             setup_ok = False
             while not setup_ok:
-                op, data = await asyncio.wait_for(ws_read_message(reader), timeout=4.5)
+                op, data = await asyncio.wait_for(ws_read_message(reader), timeout=timeout_sec)
                 if op == 0x8:
-                    return False
+                    code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 0
+                    reason = data[2:].decode("utf-8", errors="ignore") if len(data) > 2 else ""
+                    decky.logger.warning(f"Live WS closed during setup ({code} {reason})")
+                    writer.close()
+                    return None
                 if op == 0x9:
                     writer.write(ws_pack_frame(0xA, data))
                     await writer.drain()
                     continue
                 if op in (0x1, 0x2):
                     parsed = json.loads(data.decode("utf-8", errors="ignore"))
+                    if "error" in parsed:
+                        decky.logger.warning(f"Live WS setup error ({parsed.get('error')})")
+                        writer.close()
+                        return None
                     if "setupComplete" in parsed:
                         setup_ok = True
+            return (reader, writer)
+        except Exception as exc:
+            decky.logger.warning(f"Live WS connect failed: {exc}")
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            return None
 
+    async def _close_prewarmed_ws(self) -> None:
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            self._prewarm_task.cancel()
+            try:
+                await self._prewarm_task
+            except BaseException:
+                pass
+        self._prewarm_task = None
+        async with self._prewarm_lock:
+            held = self._prewarm_ws
+            self._prewarm_ws = None
+        if held is not None:
+            _, writer, _ = held
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _claim_prewarmed_ws(self):
+        async with self._prewarm_lock:
+            held = self._prewarm_ws
+            self._prewarm_ws = None
+        if held is None:
+            return None
+        reader, writer, created_at = held
+        if (time.monotonic() - created_at) > 22.0 or reader.at_eof() or writer.is_closing():
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return None
+        return (reader, writer)
+
+    async def prewarm_live_ws(self):
+        if not self._get_api_key():
+            return {"ok": False}
+        if self._voice_state == "recording":
+            return {"ok": False, "busy": True}
+        async with self._prewarm_lock:
+            held = self._prewarm_ws
+            if held is not None:
+                reader, writer, created_at = held
+                if (time.monotonic() - created_at) <= 18.0 and not reader.at_eof() and not writer.is_closing():
+                    return {"ok": True, "warm": True}
+                self._prewarm_ws = None
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return {"ok": True, "warming": True}
+
+        async def _warm():
+            pair = await self._open_live_ws_connection(timeout_sec=3.5)
+            if pair is None:
+                return
+            reader, writer = pair
+            if self._voice_state == "recording":
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+                return
+            async with self._prewarm_lock:
+                old = self._prewarm_ws
+                self._prewarm_ws = (reader, writer, time.monotonic())
+            if old is not None:
+                try:
+                    old[1].close()
+                except Exception:
+                    pass
+            try:
+                await asyncio.to_thread(self._gemini.warm_https_connection)
+            except Exception:
+                pass
+
+        self._prewarm_task = asyncio.create_task(_warm())
+        return {"ok": True}
+
+    @staticmethod
+    def _join_transcript_piece(base: str, piece: str) -> str:
+        if not piece:
+            return base
+        if not base:
+            return piece
+        if base.endswith((" ", "\n")) or piece.startswith((" ", ".", ",", "!", "?", ";", ":", "'", '"', ")", "]", "}")):
+            return base + piece
+        return base + " " + piece
+
+    async def _live_ws_stream(self) -> bool:
+        if not self._get_api_key():
+            return False
+        writer = None
+        try:
+            pair = await self._claim_prewarmed_ws()
+            if pair is None:
+                pair = await self._open_live_ws_connection(timeout_sec=3.5)
+            if pair is None:
+                return False
+            reader, writer = pair
+            self._ws_live_connected = True
+            ws_write_lock = asyncio.Lock()
+
+            async def _ws_send(opcode: int, payload: bytes) -> None:
+                async with ws_write_lock:
+                    if not writer.is_closing():
+                        writer.write(ws_pack_frame(opcode, payload))
+                        await writer.drain()
+
+            async def _on_ping(ping_payload: bytes) -> None:
+                await _ws_send(0xA, ping_payload)
+
+            decky.logger.info("Live WS transcribe session streaming (gemini-3.5-transcribe-live)")
             committed = ""
             interim = ""
             read_offset = 0
             ws_alive = True
+            gain_smoother = LivePcmGainSmoother(self._get_mic_sensitivity())
 
             async def _recv_loop():
                 nonlocal committed, interim, ws_alive
                 try:
                     while ws_alive and self._voice_state == "recording":
-                        op, data = await ws_read_message(reader)
+                        op, data = await ws_read_message(reader, on_ping=_on_ping)
                         if op == 0x8:
+                            code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 0
+                            reason = data[2:].decode("utf-8", errors="ignore") if len(data) > 2 else ""
+                            decky.logger.warning(f"Live WS closed by server ({code} {reason})")
                             ws_alive = False
                             break
                         if op == 0x9:
-                            writer.write(ws_pack_frame(0xA, data))
-                            await writer.drain()
+                            await _ws_send(0xA, data)
                             continue
                         if op in (0x1, 0x2):
                             msg = json.loads(data.decode("utf-8", errors="ignore"))
+                            if "error" in msg:
+                                decky.logger.warning(f"Live WS server error: {msg.get('error')}")
+                                ws_alive = False
+                                break
                             sc = msg.get("serverContent") or {}
                             f_txt = str((sc.get("inputTranscription") or {}).get("text") or "")
                             i_txt = str((sc.get("interimInputTranscription") or {}).get("text") or "")
+                            if not f_txt and not i_txt:
+                                mt_parts = (sc.get("modelTurn") or {}).get("parts") or []
+                                mt_txt = " ".join(
+                                    str(p.get("text") or "").strip() for p in mt_parts if isinstance(p, dict)
+                                ).strip()
+                                if mt_txt:
+                                    f_txt = mt_txt
+                                elif sc.get("turnComplete") and interim.strip():
+                                    committed = self._join_transcript_piece(committed, interim.strip())
+                                    interim = ""
+                                else:
+                                    continue
                             if f_txt:
-                                if committed and not committed.endswith(" ") and not f_txt.startswith(" "):
-                                    committed += " "
-                                committed += f_txt
+                                committed = self._join_transcript_piece(committed, f_txt)
                                 interim = ""
-                            elif i_txt:
-                                interim = (" " + i_txt) if (committed and not committed.endswith(" ") and not i_txt.startswith(" ")) else i_txt
-                            else:
-                                continue
-                            combined = " ".join((committed + interim).split()).strip()
+                            if i_txt:
+                                interim = self._join_transcript_piece("", i_txt)
+                            combined = " ".join(self._join_transcript_piece(committed, interim).split()).strip()
                             if combined and self._voice_state == "recording":
                                 self._voice_live_transcript = combined
                 except asyncio.CancelledError:
                     ws_alive = False
-                except Exception:
+                except Exception as exc:
+                    decky.logger.warning(f"Live WS recv stopped: {exc}")
                     ws_alive = False
 
             recv_task = asyncio.create_task(_recv_loop())
             pcm_buf = bytearray()
             try:
-                while ws_alive and self._voice_state == "recording" and self._voice_pcm_path:
-                    await asyncio.sleep(0.04)
-                    if self._voice_state != "recording" or not self._voice_pcm_path:
-                        break
-                    chunk, read_offset = await asyncio.to_thread(
-                        read_pcm_slice_sync, self._voice_pcm_path, read_offset
-                    )
-                    if chunk:
-                        pcm_buf.extend(chunk)
+                if self._voice_is_pipe and self._ws_audio_queue is not None:
+                    while ws_alive and self._voice_state == "recording":
+                        while not self._ws_audio_queue.empty():
+                            try:
+                                pcm_buf.extend(self._ws_audio_queue.get_nowait())
+                            except Exception:
+                                break
+                        if len(pcm_buf) < 640:
+                            try:
+                                wait_sec = 0.015 if len(pcm_buf) > 0 else 0.06
+                                chunk = await asyncio.wait_for(self._ws_audio_queue.get(), timeout=wait_sec)
+                                if chunk:
+                                    pcm_buf.extend(chunk)
+                            except asyncio.TimeoutError:
+                                pass
+                        if self._voice_state != "recording" or not ws_alive:
+                            break
+                        if not pcm_buf:
+                            continue
                         if len(pcm_buf) > 65536:
                             del pcm_buf[:-65536]
-                        level, has_speech = compute_pcm_level_and_speech(
-                            bytes(pcm_buf[-16000:]), self._get_gate_threshold()
-                        )
-                        self._voice_live_level = level
-                        if has_speech:
-                            self._voice_speech_detected = True
-                        if len(pcm_buf) >= 1280:
-                            frame_pcm = apply_mic_sensitivity_gain(bytes(pcm_buf), self._get_mic_sensitivity())
-                            pcm_buf.clear()
+                        sens_now = self._get_mic_sensitivity()
+                        while len(pcm_buf) > 0 and ws_alive and self._voice_state == "recording":
+                            take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
+                            raw_slice = bytes(pcm_buf[:take])
+                            del pcm_buf[:take]
+                            frame_pcm = gain_smoother.process(raw_slice, sens_now)
                             audio_msg = json.dumps({
                                 "realtimeInput": {
                                     "audio": {
@@ -578,11 +813,49 @@ class Plugin:
                                     }
                                 }
                             }).encode("utf-8")
-                            writer.write(ws_pack_frame(0x1, audio_msg))
-                            await writer.drain()
-                return True
+                            await _ws_send(0x1, audio_msg)
+                else:
+                    while ws_alive and self._voice_state == "recording" and self._voice_pcm_path:
+                        await asyncio.sleep(0.02)
+                        if self._voice_state != "recording" or not self._voice_pcm_path:
+                            break
+                        chunk, read_offset = await asyncio.to_thread(
+                            read_pcm_slice_sync, self._voice_pcm_path, read_offset
+                        )
+                        if chunk:
+                            pcm_buf.extend(chunk)
+                            if len(pcm_buf) > 65536:
+                                del pcm_buf[:-65536]
+                            level, has_speech = compute_pcm_level_and_speech(
+                                bytes(pcm_buf[-1600:]), self._get_gate_threshold()
+                            )
+                            self._voice_live_level = level
+                            if has_speech:
+                                self._voice_speech_detected = True
+                            sens_now = self._get_mic_sensitivity()
+                            while len(pcm_buf) >= 640 and ws_alive and self._voice_state == "recording":
+                                take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
+                                raw_slice = bytes(pcm_buf[:take])
+                                del pcm_buf[:take]
+                                frame_pcm = gain_smoother.process(raw_slice, sens_now)
+                                audio_msg = json.dumps({
+                                    "realtimeInput": {
+                                        "audio": {
+                                            "data": base64.b64encode(frame_pcm).decode("ascii"),
+                                            "mimeType": "audio/pcm;rate=16000",
+                                        }
+                                    }
+                                }).encode("utf-8")
+                                await _ws_send(0x1, audio_msg)
+                if ws_alive and self._voice_state != "recording":
+                    try:
+                        await _ws_send(0x1, json.dumps({"realtimeInput": {"audioStreamEnd": True}}).encode("utf-8"))
+                    except Exception:
+                        pass
+                return self._voice_state != "recording"
             finally:
                 ws_alive = False
+                self._ws_live_connected = False
                 pcm_buf.clear()
                 recv_task.cancel()
                 try:
@@ -590,54 +863,99 @@ class Plugin:
                 except BaseException:
                     pass
         except Exception as exc:
-            decky.logger.debug(f"Live WS fallback triggered: {exc}")
+            decky.logger.warning(f"Live WS fallback triggered: {exc}")
             return False
         finally:
+            self._ws_live_connected = False
             if writer is not None:
                 try:
                     writer.close()
                 except Exception:
                     pass
 
+    async def _run_rest_preview_snapshot(self, pcm_bytes: bytes) -> None:
+        if self._live_stt_inflight or self._voice_state != "recording":
+            return
+        self._live_stt_inflight = True
+        self._voice_last_stt_bytes = len(pcm_bytes)
+        try:
+            snap = pcm_bytes[-160000:] if len(pcm_bytes) > 160000 else pcm_bytes
+            snap = apply_mic_sensitivity_gain(snap, self._get_mic_sensitivity())
+            wav_bytes = pcm16_to_wav(snap, 16000)
+            b64 = base64.b64encode(wav_bytes).decode("ascii")
+            cleaned = await asyncio.to_thread(self._transcribe_audio_snapshot_sync, b64, "audio/wav")
+            if cleaned and self._voice_state == "recording":
+                self._voice_live_transcript = cleaned
+        except Exception as exc:
+            decky.logger.warning(f"Live STT preview error: {exc}")
+        finally:
+            self._live_stt_inflight = False
+
     async def _live_transcribe_loop(self) -> None:
         try:
-            ws_completed = await self._live_ws_stream()
+            ws_task = asyncio.create_task(self._live_ws_stream())
+            started_at = time.monotonic()
+
+            # Assist with fast REST preview if Live WS is still handshaking past 1.8s so UI shows words promptly.
+            while not ws_task.done() and self._voice_state == "recording":
+                if not self._ws_live_connected and (time.monotonic() - started_at) >= 1.8:
+                    pcm_bytes = bytes(self._voice_pcm_buf) if self._voice_is_pipe else b""
+                    if len(pcm_bytes) >= 9600 and (len(pcm_bytes) - self._voice_last_stt_bytes) >= 6400:
+                        soft_gate = max(2, self._get_gate_threshold() // 2)
+                        if self._voice_speech_detected or self._voice_live_level >= soft_gate:
+                            await self._run_rest_preview_snapshot(pcm_bytes)
+                await asyncio.sleep(0.08)
+
+            ws_completed = False
+            try:
+                ws_completed = await ws_task
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ws_completed = False
+
             if ws_completed or self._voice_state != "recording":
                 return
 
-            while self._voice_state == "recording" and self._voice_pcm_path:
-                await asyncio.sleep(0.20)
-                if self._voice_state != "recording" or not self._voice_pcm_path:
+            decky.logger.info("Using REST snapshot live transcription fallback")
+            while self._voice_state == "recording" and (self._voice_is_pipe or self._voice_pcm_path):
+                if self._voice_new_audio_event is not None:
+                    self._voice_new_audio_event.clear()
+                    try:
+                        await asyncio.wait_for(self._voice_new_audio_event.wait(), timeout=0.06)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.06)
+                if self._voice_state != "recording":
                     break
-                raw_bytes = await asyncio.to_thread(read_file_bytes_sync, self._voice_pcm_path)
-                pcm_bytes = extract_pcm_from_audio_bytes(raw_bytes)
-                del raw_bytes
-                level, has_speech = compute_pcm_level_and_speech(pcm_bytes, self._get_gate_threshold())
-                self._voice_live_level = level
-                if has_speech:
-                    self._voice_speech_detected = True
+                if self._voice_is_pipe:
+                    pcm_bytes = bytes(self._voice_pcm_buf)
+                elif self._voice_pcm_path:
+                    raw_bytes = await asyncio.to_thread(read_file_bytes_sync, self._voice_pcm_path)
+                    pcm_bytes = extract_pcm_from_audio_bytes(raw_bytes)
+                    del raw_bytes
+                    level, has_speech = compute_pcm_level_and_speech(pcm_bytes, self._get_gate_threshold())
+                    self._voice_live_level = level
+                    if has_speech:
+                        self._voice_speech_detected = True
+                else:
+                    break
+
+                soft_gate = max(2, self._get_gate_threshold() // 2)
+                tail_has_audio = self._voice_speech_detected or (self._voice_live_level >= soft_gate)
+                if not tail_has_audio and len(pcm_bytes) >= 9600:
+                    detected, peak_lvl, _ = has_speech_in_pcm(pcm_bytes[-32000:], soft_gate)
+                    if detected or peak_lvl >= soft_gate:
+                        tail_has_audio = True
 
                 if (
-                    self._voice_speech_detected
+                    tail_has_audio
                     and len(pcm_bytes) >= 9600
-                    and (len(pcm_bytes) - self._voice_last_stt_bytes) >= 12800
+                    and (len(pcm_bytes) - self._voice_last_stt_bytes) >= 6400
                     and not self._live_stt_inflight
                 ):
-                    self._live_stt_inflight = True
-                    self._voice_last_stt_bytes = len(pcm_bytes)
-                    try:
-                        snap = pcm_bytes[-320000:] if len(pcm_bytes) > 320000 else pcm_bytes
-                        snap = trim_pcm_silence(snap, 16000)
-                        snap = apply_mic_sensitivity_gain(snap, self._get_mic_sensitivity())
-                        wav_bytes = pcm16_to_wav(snap, 16000)
-                        b64 = base64.b64encode(wav_bytes).decode("ascii")
-                        cleaned = await asyncio.to_thread(self._transcribe_audio_snapshot_sync, b64, "audio/wav")
-                        if cleaned and self._voice_state == "recording":
-                            self._voice_live_transcript = cleaned
-                    except Exception as exc:
-                        decky.logger.debug(f"Live STT preview error: {exc}")
-                    finally:
-                        self._live_stt_inflight = False
+                    await self._run_rest_preview_snapshot(pcm_bytes)
         except asyncio.CancelledError:
             pass
 
@@ -655,20 +973,28 @@ class Plugin:
     async def _terminate_voice_process(self, collect_bytes: bool = False) -> bytes:
         proc = self._voice_proc
         tmp_path = self._voice_pcm_path
+        is_pipe = self._voice_is_pipe
         self._voice_proc = None
         self._voice_pcm_path = ""
+        self._voice_is_pipe = False
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=1.5)
+                await asyncio.wait_for(proc.wait(), timeout=0.8)
             except Exception:
                 try:
                     proc.kill()
-                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    await asyncio.wait_for(proc.wait(), timeout=0.4)
                 except Exception:
                     pass
+        await self._cancel_task_safely(self._pcm_reader_task)
+        self._pcm_reader_task = None
         raw_bytes = b""
-        if tmp_path and os.path.exists(tmp_path):
+        if is_pipe:
+            if collect_bytes and len(self._voice_pcm_buf) > 0:
+                raw_bytes = bytes(self._voice_pcm_buf)
+            self._voice_pcm_buf.clear()
+        elif tmp_path and os.path.exists(tmp_path):
             try:
                 if collect_bytes:
                     raw_bytes = await asyncio.to_thread(read_file_bytes_sync, tmp_path)
@@ -687,6 +1013,8 @@ class Plugin:
             self._screen_capture_task = None
             self._clear_screen_snapshot()
         self._live_stt_inflight = False
+        self._ws_audio_queue = None
+        self._voice_new_audio_event = None
         await self._cancel_task_safely(self._voice_timeout_task)
         self._voice_timeout_task = None
         await self._terminate_voice_process(collect_bytes=False)
@@ -723,7 +1051,8 @@ class Plugin:
             audio_bytes = base64.b64decode(audio_b64)
             if mime_type == "audio/wav" and len(audio_bytes) > 46:
                 pcm_part = extract_pcm_from_audio_bytes(audio_bytes)
-                has_speech, level, _ = has_speech_in_pcm(pcm_part, self._get_gate_threshold())
+                soft_gate = max(2, self._get_gate_threshold() // 2)
+                has_speech, level, _ = has_speech_in_pcm(pcm_part, soft_gate)
                 self._voice_live_level = level
                 if has_speech:
                     self._voice_speech_detected = True
@@ -735,6 +1064,52 @@ class Plugin:
             return {"ok": True, "transcript": cleaned}
         except Exception:
             return {"ok": False, "transcript": ""}
+
+    async def start_web_live_stream(self):
+        if not self._get_api_key():
+            return {"ok": False}
+        async with self._voice_lock:
+            await self._cleanup_voice_proc(preserve_screen=True)
+            self._voice_last_error = ""
+            self._voice_backend = "webaudio"
+            self._voice_is_pipe = True
+            self._voice_pcm_buf.clear()
+            self._voice_live_transcript = ""
+            self._voice_live_level = 0
+            self._voice_speech_detected = False
+            self._voice_last_stt_bytes = 0
+            self._live_stt_inflight = False
+            self._ws_audio_queue = asyncio.Queue(maxsize=256)
+            self._voice_new_audio_event = asyncio.Event()
+            self._voice_state = "recording"
+            self._voice_timeout_task = asyncio.create_task(self._voice_safety_timeout())
+            self._live_stt_task = asyncio.create_task(self._live_transcribe_loop())
+            return {"ok": True}
+
+    async def push_web_live_pcm(self, pcm_b64: str):
+        if self._voice_state != "recording" or not pcm_b64:
+            return {"ok": False, "live_transcript": self._voice_live_transcript, "ws_connected": self._ws_live_connected}
+        try:
+            chunk = base64.b64decode(pcm_b64)
+            if chunk:
+                self._voice_pcm_buf.extend(chunk)
+                if len(self._voice_pcm_buf) > 640000:
+                    del self._voice_pcm_buf[:-640000]
+                if self._ws_audio_queue is not None:
+                    if self._ws_audio_queue.full():
+                        try:
+                            self._ws_audio_queue.get_nowait()
+                        except Exception:
+                            pass
+                    try:
+                        self._ws_audio_queue.put_nowait(chunk)
+                    except Exception:
+                        pass
+                if self._voice_new_audio_event is not None:
+                    self._voice_new_audio_event.set()
+            return {"ok": True, "live_transcript": self._voice_live_transcript, "ws_connected": self._ws_live_connected}
+        except Exception:
+            return {"ok": False, "live_transcript": self._voice_live_transcript, "ws_connected": self._ws_live_connected}
 
     async def cancel_native_voice_capture(self):
         async with self._voice_lock:
@@ -774,77 +1149,103 @@ class Plugin:
             self._pending_voice_audio_mime = "audio/wav"
             env = resolve_audio_env(self._decky_user)
 
+            stdbuf_bin = shutil.which("stdbuf")
             candidates = []
             parecord_bin = shutil.which("parecord")
             if parecord_bin:
-                candidates.append(("parecord", [parecord_bin, "--channels=1", "--rate=16000", "--format=s16le", "--latency-msec=20", "--raw"]))
-            pw_record_bin = shutil.which("pw-record")
-            if pw_record_bin:
-                candidates.append(("pw-record", [pw_record_bin, "--format", "s16", "--rate", "16000", "--channels", "1"]))
+                candidates.append(("parecord", True, [parecord_bin, "--channels=1", "--rate=16000", "--format=s16le", "--latency-msec=10", "--raw"]))
+            pw_cat_bin = shutil.which("pw-cat")
+            if pw_cat_bin:
+                pw_cat_cmd = [pw_cat_bin, "--record", "--raw", "--rate=16000", "--channels=1", "--format=s16", "-"]
+                if stdbuf_bin:
+                    pw_cat_cmd = [stdbuf_bin, "-o0"] + pw_cat_cmd
+                candidates.append(("pw-cat", True, pw_cat_cmd))
             arecord_bin = shutil.which("arecord")
             if arecord_bin:
-                candidates.append(("arecord", [arecord_bin, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]))
+                candidates.append(("arecord", True, [arecord_bin, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"]))
+            pw_record_bin = shutil.which("pw-record")
+            if pw_record_bin:
+                candidates.append(("pw-record", False, [pw_record_bin, "--format", "s16", "--rate", "16000", "--channels", "1"]))
 
             if not candidates:
                 return {"ok": False, "fallback_web": True, "error": "No SteamOS native audio recorder found."}
 
             last_err = "Audio recorder failed to start."
-            for backend_name, base_cmd in candidates:
-                suffix = ".wav" if backend_name == "pw-record" else ".pcm"
-                fd, tmp_path = tempfile.mkstemp(prefix="deck_assist_", suffix=suffix)
-                os.close(fd)
-                cmd = base_cmd + [tmp_path]
+            for backend_name, is_pipe, base_cmd in candidates:
+                tmp_path = ""
+                cmd = list(base_cmd)
+                if not is_pipe:
+                    fd, tmp_path = tempfile.mkstemp(prefix="deck_assist_", suffix=".wav")
+                    os.close(fd)
+                    cmd.append(tmp_path)
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
                         env=env,
-                        stdout=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE if is_pipe else asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.PIPE,
+                        limit=262144,
                     )
-                    await asyncio.sleep(0.16)
+                    await asyncio.sleep(0.02)
                     if proc.returncode is not None:
                         err_out = ""
                         try:
-                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.4)
+                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.3)
                             err_out = err_bytes.decode("utf-8", errors="ignore").strip()
                         except Exception:
                             pass
                         last_err = f"{backend_name} exited ({proc.returncode}): {err_out[:120]}"
                         decky.logger.warning(last_err)
-                        try:
-                            os.unlink(tmp_path)
-                        except OSError:
-                            pass
+                        if tmp_path:
+                            try:
+                                os.unlink(tmp_path)
+                            except OSError:
+                                pass
                         continue
                     self._voice_proc = proc
                     self._voice_pcm_path = tmp_path
+                    self._voice_is_pipe = is_pipe
+                    self._voice_pcm_buf.clear()
                     self._voice_backend = backend_name
                     self._voice_live_transcript = ""
                     self._voice_live_level = 0
                     self._voice_speech_detected = False
                     self._voice_last_stt_bytes = 0
                     self._live_stt_inflight = False
+                    self._ws_audio_queue = asyncio.Queue(maxsize=256) if is_pipe else None
+                    self._voice_new_audio_event = asyncio.Event()
                     self._voice_state = "recording"
                     if not keep_screen:
                         self._clear_screen_snapshot()
                     self._voice_timeout_task = asyncio.create_task(self._voice_safety_timeout())
+                    if is_pipe:
+                        self._pcm_reader_task = asyncio.create_task(self._pcm_pipe_reader_loop(proc))
                     self._live_stt_task = asyncio.create_task(self._live_transcribe_loop())
                     if not defer_vision and not keep_screen and bool(self.settings.get("screen_vision_enabled", True)):
                         self._screen_capture_task = asyncio.create_task(self._prefetch_voice_screen_snapshot())
-                    decky.logger.info(f"Native voice capture started ({backend_name})")
+                    decky.logger.info(f"Native voice capture started ({backend_name}, pipe={is_pipe})")
                     return {"ok": True, "backend": backend_name}
                 except Exception as exc:
                     last_err = f"{backend_name} error: {exc}"
                     decky.logger.warning(last_err)
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
+                    if tmp_path:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
 
             return {"ok": False, "fallback_web": True, "error": last_err}
 
     async def _collect_native_wav_b64(self, await_screen_task: bool = False) -> tuple:
         async with self._voice_lock:
+            self._voice_state = "thinking"
+            if self._voice_new_audio_event is not None:
+                self._voice_new_audio_event.set()
+            if self._live_stt_task is not None and not self._live_stt_task.done():
+                try:
+                    await asyncio.wait_for(self._live_stt_task, timeout=0.12)
+                except Exception:
+                    pass
             await self._cancel_task_safely(self._live_stt_task)
             self._live_stt_task = None
             if await_screen_task and self._screen_capture_task is not None and not self._screen_capture_task.done():
@@ -897,12 +1298,12 @@ class Plugin:
         audio_bytes = base64.b64decode(audio_b64)
         if mime_type == "audio/wav" and len(audio_bytes) > 46:
             pcm_part = extract_pcm_from_audio_bytes(audio_bytes)
-            has_speech, max_lvl, gate = has_speech_in_pcm(pcm_part, self._get_gate_threshold())
+            has_speech, max_lvl, _ = has_speech_in_pcm(pcm_part, 2)
             if not has_speech and not clean_transcript_text(live_hint):
                 self._voice_state = "idle"
                 self._clear_screen_snapshot()
                 self._voice_last_error = (
-                    f"Audio stayed below your {gate}% sensitivity gate ({max_lvl}% peak). Raise Mic Sensitivity or speak closer."
+                    f"No microphone audio detected ({max_lvl}% peak). Check SteamOS mic input or raise Mic Sensitivity."
                 )
                 self._voice_seq += 1
                 return {"error": self._voice_last_error}
@@ -911,9 +1312,17 @@ class Plugin:
                 audio_b64 = base64.b64encode(pcm16_to_wav(boosted_pcm, 16000)).decode("ascii")
 
         audio_part = {"inlineData": {"mimeType": mime_type, "data": audio_b64}}
+        clean_hint = clean_transcript_text(live_hint)
         cleaned = ""
         transcribe_succeeded = False
-        if not self._gemini.is_model_on_cooldown("gemini-3.5-transcribe"):
+        # When live WS already captured words, run 1 quick polish attempt (4.0s) and fall back immediately on 503/timeout.
+        # Otherwise run up to 3 fast jittered waves so transient STT 503s recover before falling back to multimodal audio.
+        stt_delays = (0.0,) if len(clean_hint) >= 2 else (0.0, 0.25, 0.65)
+        stt_timeout = 4.0 if len(clean_hint) >= 2 else 6.5
+
+        for attempt, delay_sec in enumerate(stt_delays):
+            if attempt > 0:
+                await asyncio.sleep(delay_sec + (secrets.randbelow(120) / 1000.0))
             try:
                 t_raw = await asyncio.to_thread(
                     self._gemini.call_single_model_once,
@@ -925,11 +1334,12 @@ class Plugin:
                     "",
                     False,
                     None,
-                    9.0,
+                    stt_timeout,
                 )
                 transcribe_succeeded = True
                 self._gemini.clear_model_cooldown("gemini-3.5-transcribe")
                 cleaned = str(t_raw or "").strip().strip('"').strip("'")
+                break
             except Exception as exc:
                 msg = str(exc)
                 if is_auth_error(msg):
@@ -938,9 +1348,10 @@ class Plugin:
                     self._voice_seq += 1
                     return {"error": self._voice_last_error}
                 self._gemini.mark_model_cooldown("gemini-3.5-transcribe", msg)
-                decky.logger.warning(f"gemini-3.5-transcribe failed ({msg}), checking live hint / multimodal fallback")
+                decky.logger.warning(f"gemini-3.5-transcribe attempt {attempt + 1} failed ({msg})")
+                if is_quota_error(msg) or not is_transient_error(msg):
+                    break
 
-        clean_hint = clean_transcript_text(live_hint)
         if transcribe_succeeded:
             if not cleaned or "[inaudible]" in cleaned.lower() or len(cleaned) < 2:
                 if clean_hint:
@@ -985,7 +1396,12 @@ class Plugin:
         live_hint: str = "",
         is_game_hint: bool = True,
     ):
-        return await self._prepare_audio_transcript_stage(audio_b64, mime_type, live_hint, is_game=bool(is_game_hint))
+        merged_hint = clean_transcript_text(live_hint) or clean_transcript_text(self._voice_live_transcript)
+        async with self._voice_lock:
+            if self._voice_state == "recording":
+                self._voice_state = "thinking"
+            await self._cleanup_voice_proc(preserve_screen=True)
+        return await self._prepare_audio_transcript_stage(audio_b64, mime_type, merged_hint, is_game=bool(is_game_hint))
 
     async def complete_voice_assist(
         self,
@@ -1006,7 +1422,13 @@ class Plugin:
             normalize_profile_fields(profile)
             spoiler = profile.get("spoiler_policy", "balanced")
             style = profile.get("assistant_style", "concise")
-            ctx = await asyncio.to_thread(self._steam.resolve_game_context_sync, game_title, 0, game_context_json, True)
+            ctx = await asyncio.to_thread(
+                self._steam.resolve_game_context_sync,
+                game_title,
+                0,
+                game_context_json,
+                not bool(game_context_json),
+            )
             resolved_title = ctx["title"]
             is_game = bool(ctx["is_game"])
 
@@ -1054,7 +1476,7 @@ class Plugin:
                     True,
                     ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                     TIP_RESPONSE_SCHEMA,
-                    9.5,
+                    6.5,
                 )
                 tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
                 if can_retry_screen and tip_data.get("needsScreen"):
@@ -1095,11 +1517,11 @@ class Plugin:
                 True,
                 ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                 VOICE_RESPONSE_SCHEMA,
-                12.0,
+                9.0,
             )
             cleaned_mm = ""
             try:
-                parsed = json.loads(raw)
+                parsed = json.loads(strip_json_fences(raw))
                 if isinstance(parsed, dict):
                     cleaned_mm = str(parsed.get("transcript") or "").strip().strip('"').strip("'")
             except Exception:
@@ -1260,7 +1682,7 @@ class Plugin:
                     True,
                     ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                     TIP_RESPONSE_SCHEMA,
-                    9.5,
+                    6.5,
                 )
                 tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
                 self._record_history_turn(resolved_title, cleaned, tip_data["tip"], tip_data["contextScope"])
@@ -1290,7 +1712,7 @@ class Plugin:
                     True,
                     ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                     VOICE_RESPONSE_SCHEMA,
-                    12.0,
+                    9.0,
                 )
             except Exception as exc:
                 if transcribe_err and is_auth_error(str(transcribe_err)):
@@ -1299,7 +1721,7 @@ class Plugin:
 
             cleaned = ""
             try:
-                parsed = json.loads(raw)
+                parsed = json.loads(strip_json_fences(raw))
                 if isinstance(parsed, dict):
                     cleaned = str(parsed.get("transcript") or "").strip().strip('"').strip("'")
             except Exception:

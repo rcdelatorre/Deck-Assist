@@ -6,8 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-03
+
+### Changed
+- **Real-Time Live Voice Transcription (SteamOS Native & Web Audio)**:
+  - Added standby Gemini Live WebSocket session prewarming (`prewarm_live_ws`, 22s TTL) triggered when opening the Quick Access Menu and after finishing a turn, eliminating cold TLS/WebSocket setup delay when tapping **Ask Gemini by Voice**.
+  - Switched native pipe capture (`parecord`, unbuffered `stdbuf -o0 pw-cat`, `arecord`) and WebSocket streaming to `20ms` (`640`-byte) frames with explicit `audioStreamEnd` signaling, punctuation-aware transcript joining, and `LivePcmGainSmoother` attack/release envelope scaling.
+  - Added `start_web_live_stream` / `push_web_live_pcm` in `main.py` and `encodePcm16Base64` in `src/utils/audio.ts` so even the Web Audio fallback streams `~85ms` 16kHz PCM16 batches over Gemini Live WebSocket.
+  - Added non-blocking REST preview assist when Live WebSocket handshake exceeds `1.8s` while preventing duplicate prefix concatenation once Live WS connects.
+- **Staggered Model Hedging & Timeout Hardening (`gemini_client.py`, `main.py`, `src/index.tsx`, `server.ts`)**:
+  - Added a thread-safe LIFO HTTPS keep-alive connection pool (`_acquire_conn` / `_release_conn`, 45s TTL) plus persistent worker executor and HTTPS prewarming during QAM open, eliminating cold TLS handshakes on voice answers while preserving real-time Live WS transcription untouched.
+  - Added adaptive 6-wave `24s` failover across `gemini-4-hydrogen` (`thinkingLevel: LOW`) and `gemini-3.1-flash-lite` (`thinkingLevel: MINIMAL`) with `2.0s` Wave-1 stagger (zero double-billing on healthy `<2s` answers), instant `0ms` switch on `429`/`503`, `10–11.5s` fallback headroom, `180s` quota-model isolation so exhausted models aren't re-polled prematurely, full response-schema descriptions, and markdown fence stripping.
+  - Optimized `stopAndSendVoice` to refresh active game telemetry in parallel with Stage 1 and bypass slow STT retries immediately when real-time live transcription already captured the spoken prompt.
+
+### Fixed
+- **Critical Plugin Runtime Imports & Live WS Frame Handling (`main.py`, `gemini_client.py`)**:
+  - Fixed missing top-level imports (`secrets`, `struct`, `concurrent.futures`, `LivePcmGainSmoother`, `is_transient_error`, `pick_preferred_error`) in `main.py` that raised `NameError` during Live WebSocket handshakes and REST fallback snapshots.
+  - Fixed `ws_read_message` to respond immediately to mid-fragment RFC 6455 Ping (`0x9`) frames, handled `turnComplete` interim commits cleanly, and ensured `prepare_web_voice_assist` shuts down active Web Live stream tasks cleanly.
+  - Fixed Web Audio capture sample-rate handling, live transcript reconciliation, and `voiceActionEpochRef` race protection in `src/index.tsx`.
+- Resolved GitHub Actions `pnpm/action-setup@v4` duplicate version conflict with `package.json` `packageManager`, updated `tsconfig.json` `moduleResolution` to `"bundler"`, and switched CI typechecking to `pnpm exec tsc --noEmit`.
+
 ### Planned
-- Submit verified plugin PR to `SteamDeckHomebrew/decky-plugin-database` after locking `pnpm-lock.yaml` (pnpm v9) and setting `publish.image` in `plugin.json`.
+- Submit verified plugin PR to `SteamDeckHomebrew/decky-plugin-database` after committing `pnpm-lock.yaml` (pnpm v9).
 
 ---
 

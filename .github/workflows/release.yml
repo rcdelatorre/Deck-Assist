@@ -77,6 +77,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: deck-assist-dist
+          if-no-files-found: ignore
           path: |
             dist/
             deck-assist-*.zip

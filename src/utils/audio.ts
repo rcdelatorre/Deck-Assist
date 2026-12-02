@@ -74,3 +74,30 @@ export function encodeWav16kBase64(
     peakLevel: Math.min(100, Math.round(peak * 260)),
   };
 }
+
+export function encodePcm16Base64(chunks: Float32Array[], sourceRate: number): string {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  if (total === 0) return "";
+  const merged = new Float32Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.length;
+  }
+  const ratio = Math.max(0.5, sourceRate / 16000);
+  const outLen = Math.max(1, Math.floor(merged.length / ratio));
+  const buf = new ArrayBuffer(outLen * 2);
+  const view = new DataView(buf);
+  for (let i = 0; i < outLen; i++) {
+    const sample = merged[Math.min(merged.length - 1, Math.floor(i * ratio))] || 0;
+    const clamped = Math.max(-1, Math.min(1, sample));
+    view.setInt16(i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}

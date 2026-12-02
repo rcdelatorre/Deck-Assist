@@ -136,6 +136,58 @@ def apply_mic_sensitivity_gain(pcm_bytes: bytes, mic_sensitivity: int) -> bytes:
     return struct.pack("<" + "h" * sample_count, *scaled)
 
 
+def scale_live_pcm_chunk(pcm_bytes: bytes, mic_sensitivity: int, gate_threshold: int = 18) -> bytes:
+    """Apply fixed smooth gain (no per-chunk AGC steps that break Live VAD/ASR)."""
+    sens = normalize_mic_sensitivity(mic_sensitivity, 75)
+    sample_count = len(pcm_bytes) // 2
+    if sample_count <= 0 or sens <= 65:
+        return pcm_bytes
+    gain = 1.0 + ((sens - 65) / 35.0) * 0.65
+    if gain <= 1.05:
+        return pcm_bytes
+    samples = struct.unpack("<" + "h" * sample_count, pcm_bytes[: sample_count * 2])
+    scaled = [max(-32768, min(32767, int(round(s * gain)))) for s in samples]
+    return struct.pack("<" + "h" * sample_count, *scaled)
+
+
+class LivePcmGainSmoother:
+    """Smooth exponential attack/release gain controller for real-time PCM16 VAD & ASR."""
+
+    def __init__(self, mic_sensitivity: int = 75):
+        self.mic_sensitivity = normalize_mic_sensitivity(mic_sensitivity, 75)
+        self._env_peak = 3200.0
+        self._gain = 1.0
+
+    def process(self, pcm_bytes: bytes, mic_sensitivity: int = None) -> bytes:
+        if mic_sensitivity is not None:
+            self.mic_sensitivity = normalize_mic_sensitivity(mic_sensitivity, self.mic_sensitivity)
+        sample_count = len(pcm_bytes) // 2
+        if sample_count <= 0:
+            return pcm_bytes
+        if self.mic_sensitivity <= 52:
+            return pcm_bytes
+        samples = struct.unpack("<" + "h" * sample_count, pcm_bytes[: sample_count * 2])
+        chunk_peak = max((abs(s) for s in samples), default=0)
+        if chunk_peak > self._env_peak:
+            self._env_peak = (self._env_peak * 0.65) + (float(chunk_peak) * 0.35)
+        else:
+            self._env_peak = max(900.0, (self._env_peak * 0.96) + (float(chunk_peak) * 0.04))
+        max_target_gain = 1.0 + ((self.mic_sensitivity - 52) / 48.0) * 1.85
+        headroom_cap = 26000.0 / max(1200.0, self._env_peak)
+        desired_gain = min(max_target_gain, headroom_cap)
+        if desired_gain < 1.0:
+            desired_gain = 1.0
+        alpha = 0.35 if desired_gain < self._gain else 0.08
+        self._gain = (self._gain * (1.0 - alpha)) + (desired_gain * alpha)
+        if chunk_peak > 0 and (chunk_peak * self._gain) > 31500.0:
+            self._gain = max(1.0, 30500.0 / float(chunk_peak))
+        if self._gain <= 1.04:
+            return pcm_bytes
+        g = self._gain
+        scaled = [max(-32768, min(32767, int(round(s * g)))) for s in samples]
+        return struct.pack("<" + "h" * sample_count, *scaled)
+
+
 def clean_transcript_text(raw: str) -> str:
     cleaned = str(raw or "").strip().strip('"').strip("'").strip()
     if not cleaned or len(cleaned) < 2:
@@ -154,7 +206,11 @@ def read_pcm_slice_sync(path: str, offset: int) -> tuple:
         with open(path, "rb") as f:
             if offset == 0:
                 head = f.read(256)
-                if head[:4] == b"RIFF" and len(head) >= 44:
+                if not head:
+                    return (b"", 0)
+                if head[:4] == b"RIFF":
+                    if len(head) < 44:
+                        return (b"", 0)
                     idx = head.find(b"data", 12, 256)
                     data_start = (idx + 8) if idx != -1 else 44
                     f.seek(data_start)
