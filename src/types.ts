@@ -99,4 +99,5 @@ export interface VoiceStatePayload {
   transcript: string;
   tipData: TipData | null;
   error: string;
+  can_retry_last?: boolean;
 }

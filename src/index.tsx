@@ -26,6 +26,7 @@ import {
   prewarmLiveWs,
   pushWebLivePcm,
   resetNativeVoiceCapture,
+  retryLastVoiceAssist,
   saveAndVerifyApiKey,
   saveSettings,
   startNativeVoiceCapture,
@@ -60,6 +61,8 @@ let globalVoiceState: "idle" | "recording" | "thinking" = "idle";
 let globalCachedSettings: Record<string, any> | null = null;
 let globalResponseTip: TipData | null = null;
 let globalResponseError: string | null = null;
+let globalCanRetryLastVoice = false;
+let globalPendingRetryTranscript = "";
 let globalLastVoiceSeq = 0;
 let globalLastFocusedId: string | null = null;
 let globalLastScrollTop = 0;
@@ -84,6 +87,8 @@ function QuickAccessSettings() {
   const [speechDetected, setSpeechDetected] = useState<boolean>(false);
   const [responseTip, setResponseTip] = useState<TipData | null>(globalResponseTip);
   const [responseError, setResponseError] = useState<string | null>(globalResponseError);
+  const [canRetryLastVoice, setCanRetryLastVoice] = useState<boolean>(globalCanRetryLastVoice);
+  const [resettingVoice, setResettingVoice] = useState<boolean>(false);
   const [responseFocused, setResponseFocused] = useState<boolean>(false);
 
   const settingsRef = useRef<Record<string, any> | null>(globalCachedSettings);
@@ -126,6 +131,9 @@ function QuickAccessSettings() {
   const visionPeekRef = useRef<boolean>(false);
   const voicePollInflightRef = useRef<boolean>(false);
   const voiceActionEpochRef = useRef<number>(0);
+  const webLiveEpochRef = useRef<number>(0);
+  const resettingVoiceRef = useRef<boolean>(false);
+  const retryingLastVoiceRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
 
   const isQuickAccessVisible = typeof useQuickAccessVisible === "function" ? useQuickAccessVisible() : true;
@@ -200,7 +208,9 @@ function QuickAccessSettings() {
   }, []);
 
   const getCompanionForFocus = useCallback((focusId: string | null): HTMLElement | null => {
-    if (focusId === "voice-btn" || focusId === "voice-reset") return responseBoxRef.current;
+    if (focusId === "voice-btn" || focusId === "voice-reset" || focusId === "voice-retry-last") {
+      return responseBoxRef.current;
+    }
     if (focusId === "key-wifi") return wifiCardRef.current;
     if (focusId === "screen-vision") return steamContextRef.current;
     return null;
@@ -357,6 +367,10 @@ function QuickAccessSettings() {
             setVoiceState("idle");
           }
         }
+        if (typeof vs.can_retry_last === "boolean" && recordingModeRef.current === "none" && globalVoiceState === "idle") {
+          globalCanRetryLastVoice = vs.can_retry_last;
+          setCanRetryLastVoice(vs.can_retry_last);
+        }
         if (seq > lastVoiceSeqRef.current) {
           const shouldAutoScroll = initialVoiceHydratedRef.current;
           lastVoiceSeqRef.current = seq;
@@ -364,6 +378,9 @@ function QuickAccessSettings() {
           initialVoiceHydratedRef.current = true;
           if (vs.tipData && !vs.error) {
             const nextTip = { ...vs.tipData, transcript: vs.transcript || undefined };
+            globalCanRetryLastVoice = false;
+            globalPendingRetryTranscript = "";
+            setCanRetryLastVoice(false);
             globalResponseTip = nextTip;
             globalResponseError = null;
             setResponseTip(nextTip);
@@ -371,6 +388,9 @@ function QuickAccessSettings() {
             setPendingTranscript("");
             if (shouldAutoScroll) scrollResponseIntoView();
           } else if (vs.error) {
+            const retryable = Boolean(vs.can_retry_last);
+            globalCanRetryLastVoice = retryable;
+            setCanRetryLastVoice(retryable);
             globalResponseError = vs.error;
             setResponseError(vs.error);
             setPendingTranscript("");
@@ -669,6 +689,7 @@ function QuickAccessSettings() {
     const mode = recordingModeRef.current;
     if (mode === "none" && voiceState !== "recording" && globalRecordingMode === "none") return;
     voiceActionEpochRef.current += 1;
+    webLiveEpochRef.current += 1;
     stopWebLiveHelpers();
     const capturedPreview = liveTranscriptRef.current.trim();
     setPendingTranscript(capturedPreview);
@@ -697,6 +718,7 @@ function QuickAccessSettings() {
       needs_vision?: boolean;
       needs_audio_fallback?: boolean;
       error?: string;
+      can_retry_last?: boolean;
     }>;
 
     if (mode === "web") {
@@ -709,6 +731,9 @@ function QuickAccessSettings() {
         setVoiceState("idle");
         setPendingTranscript("");
         setThinkingStatus("");
+        globalCanRetryLastVoice = false;
+        globalPendingRetryTranscript = "";
+        setCanRetryLastVoice(false);
         const errText = `No microphone audio detected (${Math.max(maxWindowLevel, peakLevel)}% peak). Check SteamOS mic input or raise Mic Sensitivity.`;
         globalResponseError = errText;
         setResponseError(errText);
@@ -729,6 +754,9 @@ function QuickAccessSettings() {
       setVoiceState("idle");
       setPendingTranscript("");
       setThinkingStatus("");
+      const stage1Retryable = Boolean(stage1?.can_retry_last);
+      globalCanRetryLastVoice = stage1Retryable;
+      setCanRetryLastVoice(stage1Retryable);
       const errMsg = stage1?.error || "Voice capture failed.";
       globalResponseError = errMsg;
       setResponseError(errMsg);
@@ -738,6 +766,7 @@ function QuickAccessSettings() {
 
     let resolvedTranscript = (stage1.transcript || capturedPreview || "").trim();
     if (resolvedTranscript) {
+      globalPendingRetryTranscript = resolvedTranscript;
       setPendingTranscript(resolvedTranscript);
     }
 
@@ -764,6 +793,7 @@ function QuickAccessSettings() {
     if (finalRes?.needs_screen_retry && visionEnabled) {
       if (finalRes.transcript) {
         resolvedTranscript = finalRes.transcript;
+        globalPendingRetryTranscript = resolvedTranscript;
         setPendingTranscript(resolvedTranscript);
       }
       setThinkingStatus("Screen context needed — peeking cleanly...");
@@ -789,11 +819,17 @@ function QuickAccessSettings() {
         ...finalRes.tipData,
         transcript: finalRes.transcript || resolvedTranscript || undefined,
       };
+      globalCanRetryLastVoice = false;
+      globalPendingRetryTranscript = "";
+      setCanRetryLastVoice(false);
       globalResponseTip = nextTip;
       globalResponseError = null;
       setResponseTip(nextTip);
       setResponseError(null);
     } else {
+      const retryable = Boolean(finalRes?.can_retry_last ?? resolvedTranscript);
+      globalCanRetryLastVoice = retryable;
+      setCanRetryLastVoice(retryable);
       const errMsg = finalRes?.error || "Voice capture failed.";
       globalResponseError = errMsg;
       setResponseError(errMsg);
@@ -839,7 +875,10 @@ function QuickAccessSettings() {
 
     voiceActionEpochRef.current += 1;
     globalResponseError = null;
+    globalCanRetryLastVoice = false;
+    globalPendingRetryTranscript = "";
     setResponseError(null);
+    setCanRetryLastVoice(false);
     setPendingTranscript("");
     setThinkingStatus("");
     liveTranscriptRef.current = "";
@@ -882,7 +921,7 @@ function QuickAccessSettings() {
       const maxWebSamples = (ctx.sampleRate || 48000) * 25;
       const sampleRateNow = ctx.sampleRate || 48000;
       const liveBatchSamples = Math.max(512, Math.floor(sampleRateNow * 0.085));
-      const recEpoch = voiceActionEpochRef.current;
+      webLiveEpochRef.current += 1;
       chunksRef.current = [];
       chunkSamplesRef.current = 0;
       webPreviewLastChunksRef.current = 0;
@@ -894,6 +933,7 @@ function QuickAccessSettings() {
 
       proc.onaudioprocess = (e) => {
         if (recordingModeRef.current === "web" && mountedRef.current) {
+          const batchEpoch = webLiveEpochRef.current;
           const input = e.inputBuffer.getChannelData(0);
           const copy = new Float32Array(input);
           chunksRef.current.push(copy);
@@ -924,7 +964,7 @@ function QuickAccessSettings() {
                   if (
                     recordingModeRef.current !== "web" ||
                     !mountedRef.current ||
-                    recEpoch !== voiceActionEpochRef.current
+                    batchEpoch !== webLiveEpochRef.current
                   ) {
                     return;
                   }
@@ -932,7 +972,7 @@ function QuickAccessSettings() {
                     if (
                       recordingModeRef.current !== "web" ||
                       !mountedRef.current ||
-                      recEpoch !== voiceActionEpochRef.current
+                      batchEpoch !== webLiveEpochRef.current
                     ) {
                       return;
                     }
@@ -979,6 +1019,7 @@ function QuickAccessSettings() {
       webPreviewTimerRef.current = window.setInterval(() => {
         if (recordingModeRef.current !== "web" || webPreviewBusyRef.current || webWsConnectedRef.current) return;
         if (chunksRef.current.length < 16 || chunksRef.current.length < webPreviewLastChunksRef.current + 12) return;
+        const previewEpoch = webLiveEpochRef.current;
         webPreviewLastChunksRef.current = chunksRef.current.length;
         webPreviewBusyRef.current = true;
         const rate = audioCtxRef.current?.sampleRate || 48000;
@@ -992,7 +1033,13 @@ function QuickAccessSettings() {
         }
         transcribeLivePreview(base64, "audio/wav")
           .then((r) => {
-            if (recordingModeRef.current !== "web" || webWsConnectedRef.current) return;
+            if (
+              recordingModeRef.current !== "web" ||
+              webWsConnectedRef.current ||
+              previewEpoch !== webLiveEpochRef.current
+            ) {
+              return;
+            }
             const clean = (r?.transcript || "").trim();
             if (clean) {
               liveTranscriptRef.current = clean;
@@ -1001,7 +1048,9 @@ function QuickAccessSettings() {
           })
           .catch(() => {})
           .finally(() => {
-            webPreviewBusyRef.current = false;
+            if (previewEpoch === webLiveEpochRef.current) {
+              webPreviewBusyRef.current = false;
+            }
           });
       }, 320);
 
@@ -1015,46 +1064,69 @@ function QuickAccessSettings() {
   }, [voiceState, stopAndSendVoice, scrollResponseIntoView, attachWebSpeechRecognition]);
 
   const handleResetVoice = useCallback(async () => {
-    if (voiceState !== "recording" && recordingModeRef.current === "none" && globalRecordingMode === "none") {
+    if (
+      resettingVoiceRef.current ||
+      (voiceState !== "recording" && recordingModeRef.current === "none" && globalRecordingMode === "none")
+    ) {
       return;
     }
+    resettingVoiceRef.current = true;
+    setResettingVoice(true);
     voiceActionEpochRef.current += 1;
+    webLiveEpochRef.current += 1;
     globalResponseError = null;
+    globalCanRetryLastVoice = false;
+    globalPendingRetryTranscript = "";
     setResponseError(null);
+    setCanRetryLastVoice(false);
     liveTranscriptRef.current = "";
     setLiveTranscript("");
     setMicLevel(0);
     setSpeechDetected(false);
 
-    if (recordingModeRef.current === "web") {
-      chunksRef.current = [];
-      chunkSamplesRef.current = 0;
-      webPreviewLastChunksRef.current = 0;
-      webPreviewBusyRef.current = false;
-      webPendingLiveChunksRef.current = [];
-      webPendingLiveSamplesRef.current = 0;
-      webWsConnectedRef.current = false;
-      if (webSpeechRecRef.current) {
-        try {
-          webSpeechRecRef.current.stop();
-        } catch {}
-        webSpeechRecRef.current = null;
-      }
-      void startWebLiveStream()
-        .then((r) => {
-          if (mountedRef.current && recordingModeRef.current === "web") {
-            webLiveStreamActiveRef.current = Boolean(r?.ok);
-          }
-        })
-        .catch(() => {});
-      attachWebSpeechRecognition();
-      scrollResponseIntoView();
-      return;
-    }
-
     try {
+      if (recordingModeRef.current === "web") {
+        const resetEpoch = webLiveEpochRef.current;
+        chunksRef.current = [];
+        chunkSamplesRef.current = 0;
+        webPreviewLastChunksRef.current = 0;
+        webPreviewBusyRef.current = false;
+        webPendingLiveChunksRef.current = [];
+        webPendingLiveSamplesRef.current = 0;
+        webLiveChainRef.current = Promise.resolve();
+        webLiveStreamActiveRef.current = false;
+        webWsConnectedRef.current = false;
+        if (webSpeechRecRef.current) {
+          const prevRec = webSpeechRecRef.current as any;
+          prevRec.onresult = null;
+          prevRec.onerror = null;
+          try {
+            prevRec.stop();
+          } catch {}
+          webSpeechRecRef.current = null;
+        }
+        webLiveChainRef.current = startWebLiveStream()
+          .then((r) => {
+            if (
+              mountedRef.current &&
+              recordingModeRef.current === "web" &&
+              resetEpoch === webLiveEpochRef.current
+            ) {
+              webLiveStreamActiveRef.current = Boolean(r?.ok);
+            }
+          })
+          .catch(() => {
+            if (resetEpoch === webLiveEpochRef.current) {
+              webLiveStreamActiveRef.current = false;
+            }
+          });
+        attachWebSpeechRecognition();
+        scrollResponseIntoView();
+        return;
+      }
+
       const res = await resetNativeVoiceCapture();
-      voiceActionEpochRef.current += 1;
+      if (!mountedRef.current) return;
       if (!res.ok) {
         const errMsg = res.error || "Unable to reset microphone capture.";
         globalResponseError = errMsg;
@@ -1067,15 +1139,119 @@ function QuickAccessSettings() {
         recordingModeRef.current = "native";
         globalRecordingMode = "native";
         globalVoiceState = "recording";
+        if (res.backend) setVoiceBackend(res.backend);
         setVoiceState("recording");
+        scheduleFocusRestore("voice-reset");
       }
     } catch {
-      const errMsg = "Unable to reset voice capture.";
-      globalResponseError = errMsg;
-      setResponseError(errMsg);
+      if (mountedRef.current) {
+        const errMsg = "Unable to reset voice capture.";
+        globalResponseError = errMsg;
+        setResponseError(errMsg);
+      }
+    } finally {
+      resettingVoiceRef.current = false;
+      if (mountedRef.current) {
+        setResettingVoice(false);
+        scrollResponseIntoView();
+      }
     }
+  }, [voiceState, scrollResponseIntoView, attachWebSpeechRecognition, scheduleFocusRestore]);
+
+  const handleRetryLastVoice = useCallback(async () => {
+    if (
+      retryingLastVoiceRef.current ||
+      voiceState !== "idle" ||
+      globalVoiceState !== "idle" ||
+      !settingsRef.current?.has_api_key
+    ) {
+      return;
+    }
+    retryingLastVoiceRef.current = true;
+    voiceActionEpochRef.current += 1;
+    const visionEnabled = Boolean(settingsRef.current?.screen_vision_enabled ?? true);
+    globalVoiceState = "thinking";
+    setVoiceState("thinking");
+    globalResponseError = null;
+    setResponseError(null);
+    setPendingTranscript(globalPendingRetryTranscript);
+    setThinkingStatus("Retrying your last question...");
     scrollResponseIntoView();
-  }, [voiceState, scrollResponseIntoView, attachWebSpeechRecognition]);
+
+    try {
+      const resolvedGame = await refreshActiveGame();
+      const activeGameTitle = resolvedGame.is_game ? resolvedGame.title : "";
+      const gameContextJson = JSON.stringify(resolvedGame);
+
+      let finalRes = await retryLastVoiceAssist(
+        activeGameTitle,
+        gameContextJson,
+        false,
+        visionEnabled
+      );
+
+      if (finalRes?.needs_screen_retry && visionEnabled) {
+        if (finalRes.transcript) {
+          globalPendingRetryTranscript = finalRes.transcript;
+          setPendingTranscript(finalRes.transcript);
+        }
+        setThinkingStatus("Screen context needed — peeking cleanly...");
+        await new Promise<void>((r) => window.setTimeout(r, 150));
+        await captureUnobstructedScreenViaPeek();
+        setThinkingStatus("Analyzing screen & question...");
+        finalRes = await retryLastVoiceAssist(
+          activeGameTitle,
+          gameContextJson,
+          true,
+          false
+        );
+      }
+
+      if (!mountedRef.current) return;
+      if (finalRes?.ok && finalRes.tipData) {
+        const nextTip: TipData = {
+          ...finalRes.tipData,
+          transcript: finalRes.transcript || globalPendingRetryTranscript || undefined,
+        };
+        globalCanRetryLastVoice = false;
+        globalPendingRetryTranscript = "";
+        setCanRetryLastVoice(false);
+        globalResponseTip = nextTip;
+        globalResponseError = null;
+        setResponseTip(nextTip);
+        setResponseError(null);
+        scheduleFocusRestore("voice-btn");
+      } else {
+        const retryable = Boolean(finalRes?.can_retry_last);
+        globalCanRetryLastVoice = retryable;
+        setCanRetryLastVoice(retryable);
+        const errMsg = finalRes?.error || "Retry failed. Try asking again.";
+        globalResponseError = errMsg;
+        setResponseError(errMsg);
+        if (retryable) {
+          scheduleFocusRestore("voice-retry-last");
+        }
+      }
+    } catch {
+      if (mountedRef.current) {
+        const errMsg = "Unable to retry last voice question.";
+        globalResponseError = errMsg;
+        setResponseError(errMsg);
+      }
+    } finally {
+      retryingLastVoiceRef.current = false;
+      globalVoiceState = "idle";
+      if (mountedRef.current) {
+        setVoiceState("idle");
+        setPendingTranscript("");
+        setThinkingStatus("");
+        scrollResponseIntoView();
+      }
+      if (settingsRef.current?.has_api_key) {
+        void prewarmLiveWs().catch(() => {});
+      }
+    }
+  }, [voiceState, refreshActiveGame, scrollResponseIntoView, captureUnobstructedScreenViaPeek, scheduleFocusRestore]);
 
   if (!settings) {
     return (
@@ -1292,8 +1468,26 @@ function QuickAccessSettings() {
         {voiceState === "recording" && (
           <PanelSectionRow>
             <div data-assist-focus="voice-reset" style={{ width: "100%" }}>
-              <ButtonItem layout="below" onClick={() => void handleResetVoice()}>
-                Retry Voice
+              <ButtonItem
+                layout="below"
+                disabled={resettingVoice}
+                onClick={() => void handleResetVoice()}
+              >
+                {resettingVoice ? "Resetting Mic..." : "Retry Voice"}
+              </ButtonItem>
+            </div>
+          </PanelSectionRow>
+        )}
+
+        {voiceState === "idle" && Boolean(responseError) && canRetryLastVoice && (
+          <PanelSectionRow>
+            <div data-assist-focus="voice-retry-last" style={{ width: "100%" }}>
+              <ButtonItem
+                layout="below"
+                disabled={!hasApiKey || voiceState !== "idle"}
+                onClick={() => void handleRetryLastVoice()}
+              >
+                Retry Last Question
               </ButtonItem>
             </div>
           </PanelSectionRow>

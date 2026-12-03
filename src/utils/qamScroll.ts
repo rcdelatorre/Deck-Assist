@@ -65,6 +65,7 @@ export function smartScrollQamTarget(
       prevFocusId !== null &&
       prevFocusId !== "voice-btn" &&
       prevFocusId !== "voice-reset" &&
+      prevFocusId !== "voice-retry-last" &&
       prevFocusId !== "response-card";
 
     if (elRect.height > usableHeight * 0.62) {

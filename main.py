@@ -106,8 +106,13 @@ class Plugin:
         self._voice_screen_ts = 0.0
         self._pending_voice_audio_b64 = ""
         self._pending_voice_audio_mime = "audio/wav"
+        self._retry_voice_audio_b64 = ""
+        self._retry_voice_audio_mime = "audio/wav"
+        self._retry_voice_transcript = ""
+        self._retry_voice_is_game = True
         self._live_stt_inflight = False
         self._ws_live_connected = False
+        self._voice_capture_epoch = 0
         self._prewarm_ws = None
         self._prewarm_lock = asyncio.Lock()
         self._prewarm_task = None
@@ -120,6 +125,12 @@ class Plugin:
         self._voice_last_transcript = ""
         self._voice_last_tip = None
         self._voice_last_error = ""
+
+    def _clear_retry_voice_payload(self) -> None:
+        self._retry_voice_audio_b64 = ""
+        self._retry_voice_audio_mime = "audio/wav"
+        self._retry_voice_transcript = ""
+        self._retry_voice_is_game = True
 
     def _sweep_stale_temp_files(self, max_age_sec: float = 300.0) -> None:
         now = time.time()
@@ -166,6 +177,7 @@ class Plugin:
         self._clear_screen_snapshot()
         self._pending_voice_audio_b64 = ""
         self._pending_voice_audio_mime = "audio/wav"
+        self._clear_retry_voice_payload()
         self._voice_last_tip = None
         self._voice_last_transcript = ""
         self._voice_last_error = ""
@@ -699,12 +711,19 @@ class Plugin:
     async def _live_ws_stream(self) -> bool:
         if not self._get_api_key():
             return False
+        capture_epoch = self._voice_capture_epoch
         writer = None
         try:
             pair = await self._claim_prewarmed_ws()
             if pair is None:
                 pair = await self._open_live_ws_connection(timeout_sec=3.5)
-            if pair is None:
+            if pair is None or capture_epoch != self._voice_capture_epoch:
+                if pair is not None:
+                    _, early_writer = pair
+                    try:
+                        early_writer.close()
+                    except Exception:
+                        pass
                 return False
             reader, writer = pair
             self._ws_live_connected = True
@@ -729,7 +748,7 @@ class Plugin:
             async def _recv_loop():
                 nonlocal committed, interim, ws_alive
                 try:
-                    while ws_alive and self._voice_state == "recording":
+                    while ws_alive and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch:
                         op, data = await ws_read_message(reader, on_ping=_on_ping)
                         if op == 0x8:
                             code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 0
@@ -767,7 +786,7 @@ class Plugin:
                             if i_txt:
                                 interim = self._join_transcript_piece("", i_txt)
                             combined = " ".join(self._join_transcript_piece(committed, interim).split()).strip()
-                            if combined and self._voice_state == "recording":
+                            if combined and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch:
                                 self._voice_live_transcript = combined
                 except asyncio.CancelledError:
                     ws_alive = False
@@ -779,7 +798,7 @@ class Plugin:
             pcm_buf = bytearray()
             try:
                 if self._voice_is_pipe and self._ws_audio_queue is not None:
-                    while ws_alive and self._voice_state == "recording":
+                    while ws_alive and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch:
                         while not self._ws_audio_queue.empty():
                             try:
                                 pcm_buf.extend(self._ws_audio_queue.get_nowait())
@@ -793,14 +812,14 @@ class Plugin:
                                     pcm_buf.extend(chunk)
                             except asyncio.TimeoutError:
                                 pass
-                        if self._voice_state != "recording" or not ws_alive:
+                        if self._voice_state != "recording" or not ws_alive or capture_epoch != self._voice_capture_epoch:
                             break
                         if not pcm_buf:
                             continue
                         if len(pcm_buf) > 65536:
                             del pcm_buf[:-65536]
                         sens_now = self._get_mic_sensitivity()
-                        while len(pcm_buf) > 0 and ws_alive and self._voice_state == "recording":
+                        while len(pcm_buf) > 0 and ws_alive and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch:
                             take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
                             raw_slice = bytes(pcm_buf[:take])
                             del pcm_buf[:take]
@@ -815,9 +834,9 @@ class Plugin:
                             }).encode("utf-8")
                             await _ws_send(0x1, audio_msg)
                 else:
-                    while ws_alive and self._voice_state == "recording" and self._voice_pcm_path:
+                    while ws_alive and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch and self._voice_pcm_path:
                         await asyncio.sleep(0.02)
-                        if self._voice_state != "recording" or not self._voice_pcm_path:
+                        if self._voice_state != "recording" or capture_epoch != self._voice_capture_epoch or not self._voice_pcm_path:
                             break
                         chunk, read_offset = await asyncio.to_thread(
                             read_pcm_slice_sync, self._voice_pcm_path, read_offset
@@ -833,7 +852,7 @@ class Plugin:
                             if has_speech:
                                 self._voice_speech_detected = True
                             sens_now = self._get_mic_sensitivity()
-                            while len(pcm_buf) >= 640 and ws_alive and self._voice_state == "recording":
+                            while len(pcm_buf) >= 640 and ws_alive and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch:
                                 take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
                                 raw_slice = bytes(pcm_buf[:take])
                                 del pcm_buf[:take]
@@ -855,7 +874,8 @@ class Plugin:
                 return self._voice_state != "recording"
             finally:
                 ws_alive = False
-                self._ws_live_connected = False
+                if capture_epoch == self._voice_capture_epoch:
+                    self._ws_live_connected = False
                 pcm_buf.clear()
                 recv_task.cancel()
                 try:
@@ -866,15 +886,16 @@ class Plugin:
             decky.logger.warning(f"Live WS fallback triggered: {exc}")
             return False
         finally:
-            self._ws_live_connected = False
+            if capture_epoch == self._voice_capture_epoch:
+                self._ws_live_connected = False
             if writer is not None:
                 try:
                     writer.close()
                 except Exception:
                     pass
 
-    async def _run_rest_preview_snapshot(self, pcm_bytes: bytes) -> None:
-        if self._live_stt_inflight or self._voice_state != "recording":
+    async def _run_rest_preview_snapshot(self, pcm_bytes: bytes, capture_epoch: int) -> None:
+        if self._live_stt_inflight or self._voice_state != "recording" or capture_epoch != self._voice_capture_epoch:
             return
         self._live_stt_inflight = True
         self._voice_last_stt_bytes = len(pcm_bytes)
@@ -884,7 +905,7 @@ class Plugin:
             wav_bytes = pcm16_to_wav(snap, 16000)
             b64 = base64.b64encode(wav_bytes).decode("ascii")
             cleaned = await asyncio.to_thread(self._transcribe_audio_snapshot_sync, b64, "audio/wav")
-            if cleaned and self._voice_state == "recording":
+            if cleaned and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch:
                 self._voice_live_transcript = cleaned
         except Exception as exc:
             decky.logger.warning(f"Live STT preview error: {exc}")
@@ -892,18 +913,20 @@ class Plugin:
             self._live_stt_inflight = False
 
     async def _live_transcribe_loop(self) -> None:
+        ws_task = None
+        capture_epoch = self._voice_capture_epoch
         try:
             ws_task = asyncio.create_task(self._live_ws_stream())
             started_at = time.monotonic()
 
             # Assist with fast REST preview if Live WS is still handshaking past 1.8s so UI shows words promptly.
-            while not ws_task.done() and self._voice_state == "recording":
+            while not ws_task.done() and self._voice_state == "recording" and capture_epoch == self._voice_capture_epoch:
                 if not self._ws_live_connected and (time.monotonic() - started_at) >= 1.8:
                     pcm_bytes = bytes(self._voice_pcm_buf) if self._voice_is_pipe else b""
                     if len(pcm_bytes) >= 9600 and (len(pcm_bytes) - self._voice_last_stt_bytes) >= 6400:
                         soft_gate = max(2, self._get_gate_threshold() // 2)
                         if self._voice_speech_detected or self._voice_live_level >= soft_gate:
-                            await self._run_rest_preview_snapshot(pcm_bytes)
+                            await self._run_rest_preview_snapshot(pcm_bytes, capture_epoch)
                 await asyncio.sleep(0.08)
 
             ws_completed = False
@@ -914,11 +937,15 @@ class Plugin:
             except Exception:
                 ws_completed = False
 
-            if ws_completed or self._voice_state != "recording":
+            if ws_completed or self._voice_state != "recording" or capture_epoch != self._voice_capture_epoch:
                 return
 
             decky.logger.info("Using REST snapshot live transcription fallback")
-            while self._voice_state == "recording" and (self._voice_is_pipe or self._voice_pcm_path):
+            while (
+                self._voice_state == "recording"
+                and capture_epoch == self._voice_capture_epoch
+                and (self._voice_is_pipe or self._voice_pcm_path)
+            ):
                 if self._voice_new_audio_event is not None:
                     self._voice_new_audio_event.clear()
                     try:
@@ -927,7 +954,7 @@ class Plugin:
                         pass
                 else:
                     await asyncio.sleep(0.06)
-                if self._voice_state != "recording":
+                if self._voice_state != "recording" or capture_epoch != self._voice_capture_epoch:
                     break
                 if self._voice_is_pipe:
                     pcm_bytes = bytes(self._voice_pcm_buf)
@@ -954,10 +981,13 @@ class Plugin:
                     and len(pcm_bytes) >= 9600
                     and (len(pcm_bytes) - self._voice_last_stt_bytes) >= 6400
                     and not self._live_stt_inflight
+                    and capture_epoch == self._voice_capture_epoch
                 ):
-                    await self._run_rest_preview_snapshot(pcm_bytes)
+                    await self._run_rest_preview_snapshot(pcm_bytes, capture_epoch)
         except asyncio.CancelledError:
             pass
+        finally:
+            await self._cancel_task_safely(ws_task)
 
     @staticmethod
     async def _cancel_task_safely(task) -> None:
@@ -1006,6 +1036,8 @@ class Plugin:
         return raw_bytes
 
     async def _cleanup_voice_proc(self, preserve_screen: bool = False) -> None:
+        self._voice_capture_epoch += 1
+        self._ws_live_connected = False
         await self._cancel_task_safely(self._live_stt_task)
         self._live_stt_task = None
         if not preserve_screen:
@@ -1042,6 +1074,7 @@ class Plugin:
             "transcript": self._voice_last_transcript,
             "tipData": self._voice_last_tip,
             "error": self._voice_last_error,
+            "can_retry_last": bool(self._retry_voice_transcript or self._retry_voice_audio_b64),
         }
 
     async def transcribe_live_preview(self, audio_b64: str, mime_type: str = "audio/wav"):
@@ -1070,6 +1103,8 @@ class Plugin:
             return {"ok": False}
         async with self._voice_lock:
             await self._cleanup_voice_proc(preserve_screen=True)
+            self._clear_retry_voice_payload()
+            self._voice_capture_epoch += 1
             self._voice_last_error = ""
             self._voice_backend = "webaudio"
             self._voice_is_pipe = True
@@ -1079,6 +1114,7 @@ class Plugin:
             self._voice_speech_detected = False
             self._voice_last_stt_bytes = 0
             self._live_stt_inflight = False
+            self._ws_live_connected = False
             self._ws_audio_queue = asyncio.Queue(maxsize=256)
             self._voice_new_audio_event = asyncio.Event()
             self._voice_state = "recording"
@@ -1120,121 +1156,144 @@ class Plugin:
             self._voice_speech_detected = False
             self._pending_voice_audio_b64 = ""
             self._pending_voice_audio_mime = "audio/wav"
+            self._clear_retry_voice_payload()
             return {"ok": True}
 
     async def reset_native_voice_capture(self):
+        if not self._get_api_key():
+            return {"ok": False, "error": "Gemini API key not set. Open Gemini API Key below to add your key."}
         keep_screen = bool(self._voice_screen_b64 and (time.monotonic() - self._voice_screen_ts) <= 25.0)
         async with self._voice_lock:
-            await self._cleanup_voice_proc(preserve_screen=keep_screen)
-            self._voice_state = "idle"
-            self._voice_live_transcript = ""
-            self._voice_live_level = 0
-            self._voice_speech_detected = False
-            self._voice_last_stt_bytes = 0
-            self._voice_last_error = ""
-            self._pending_voice_audio_b64 = ""
-            self._pending_voice_audio_mime = "audio/wav"
-        return await self.start_native_voice_capture(defer_vision=True, preserve_screen=keep_screen)
+            res = await self._start_native_voice_capture_locked(
+                defer_vision=True,
+                preserve_screen=keep_screen,
+                keep_recording_state=True,
+            )
+            if not res.get("ok"):
+                self._voice_state = "idle"
+            self._voice_seq += 1
+            return res
 
     async def start_native_voice_capture(self, defer_vision: bool = True, preserve_screen: bool = False):
         if not self._get_api_key():
             return {"ok": False, "error": "Gemini API key not set. Open Gemini API Key below to add your key."}
         async with self._voice_lock:
-            keep_screen = bool(
-                preserve_screen and self._voice_screen_b64 and (time.monotonic() - self._voice_screen_ts) <= 25.0
+            return await self._start_native_voice_capture_locked(
+                defer_vision=defer_vision,
+                preserve_screen=preserve_screen,
+                keep_recording_state=False,
             )
-            await self._cleanup_voice_proc(preserve_screen=keep_screen)
-            self._voice_last_error = ""
-            self._pending_voice_audio_b64 = ""
-            self._pending_voice_audio_mime = "audio/wav"
-            env = resolve_audio_env(self._decky_user)
 
-            stdbuf_bin = shutil.which("stdbuf")
-            candidates = []
-            parecord_bin = shutil.which("parecord")
-            if parecord_bin:
-                candidates.append(("parecord", True, [parecord_bin, "--channels=1", "--rate=16000", "--format=s16le", "--latency-msec=10", "--raw"]))
-            pw_cat_bin = shutil.which("pw-cat")
-            if pw_cat_bin:
-                pw_cat_cmd = [pw_cat_bin, "--record", "--raw", "--rate=16000", "--channels=1", "--format=s16", "-"]
-                if stdbuf_bin:
-                    pw_cat_cmd = [stdbuf_bin, "-o0"] + pw_cat_cmd
-                candidates.append(("pw-cat", True, pw_cat_cmd))
-            arecord_bin = shutil.which("arecord")
-            if arecord_bin:
-                candidates.append(("arecord", True, [arecord_bin, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"]))
-            pw_record_bin = shutil.which("pw-record")
-            if pw_record_bin:
-                candidates.append(("pw-record", False, [pw_record_bin, "--format", "s16", "--rate", "16000", "--channels", "1"]))
+    async def _start_native_voice_capture_locked(
+        self,
+        defer_vision: bool = True,
+        preserve_screen: bool = False,
+        keep_recording_state: bool = False,
+    ):
+        keep_screen = bool(
+            preserve_screen and self._voice_screen_b64 and (time.monotonic() - self._voice_screen_ts) <= 25.0
+        )
+        await self._cleanup_voice_proc(preserve_screen=keep_screen)
+        self._voice_capture_epoch += 1
+        self._voice_last_error = ""
+        self._voice_live_transcript = ""
+        self._voice_live_level = 0
+        self._voice_speech_detected = False
+        self._voice_last_stt_bytes = 0
+        self._ws_live_connected = False
+        self._pending_voice_audio_b64 = ""
+        self._pending_voice_audio_mime = "audio/wav"
+        self._clear_retry_voice_payload()
+        if keep_recording_state:
+            self._voice_state = "recording"
+        env = resolve_audio_env(self._decky_user)
 
-            if not candidates:
-                return {"ok": False, "fallback_web": True, "error": "No SteamOS native audio recorder found."}
+        stdbuf_bin = shutil.which("stdbuf")
+        candidates = []
+        parecord_bin = shutil.which("parecord")
+        if parecord_bin:
+            candidates.append(("parecord", True, [parecord_bin, "--channels=1", "--rate=16000", "--format=s16le", "--latency-msec=10", "--raw"]))
+        pw_cat_bin = shutil.which("pw-cat")
+        if pw_cat_bin:
+            pw_cat_cmd = [pw_cat_bin, "--record", "--raw", "--rate=16000", "--channels=1", "--format=s16", "-"]
+            if stdbuf_bin:
+                pw_cat_cmd = [stdbuf_bin, "-o0"] + pw_cat_cmd
+            candidates.append(("pw-cat", True, pw_cat_cmd))
+        arecord_bin = shutil.which("arecord")
+        if arecord_bin:
+            candidates.append(("arecord", True, [arecord_bin, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"]))
+        pw_record_bin = shutil.which("pw-record")
+        if pw_record_bin:
+            candidates.append(("pw-record", False, [pw_record_bin, "--format", "s16", "--rate", "16000", "--channels", "1"]))
 
-            last_err = "Audio recorder failed to start."
-            for backend_name, is_pipe, base_cmd in candidates:
-                tmp_path = ""
-                cmd = list(base_cmd)
-                if not is_pipe:
-                    fd, tmp_path = tempfile.mkstemp(prefix="deck_assist_", suffix=".wav")
-                    os.close(fd)
-                    cmd.append(tmp_path)
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        env=env,
-                        stdout=asyncio.subprocess.PIPE if is_pipe else asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.PIPE,
-                        limit=262144,
-                    )
-                    await asyncio.sleep(0.02)
-                    if proc.returncode is not None:
-                        err_out = ""
-                        try:
-                            err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.3)
-                            err_out = err_bytes.decode("utf-8", errors="ignore").strip()
-                        except Exception:
-                            pass
-                        last_err = f"{backend_name} exited ({proc.returncode}): {err_out[:120]}"
-                        decky.logger.warning(last_err)
-                        if tmp_path:
-                            try:
-                                os.unlink(tmp_path)
-                            except OSError:
-                                pass
-                        continue
-                    self._voice_proc = proc
-                    self._voice_pcm_path = tmp_path
-                    self._voice_is_pipe = is_pipe
-                    self._voice_pcm_buf.clear()
-                    self._voice_backend = backend_name
-                    self._voice_live_transcript = ""
-                    self._voice_live_level = 0
-                    self._voice_speech_detected = False
-                    self._voice_last_stt_bytes = 0
-                    self._live_stt_inflight = False
-                    self._ws_audio_queue = asyncio.Queue(maxsize=256) if is_pipe else None
-                    self._voice_new_audio_event = asyncio.Event()
-                    self._voice_state = "recording"
-                    if not keep_screen:
-                        self._clear_screen_snapshot()
-                    self._voice_timeout_task = asyncio.create_task(self._voice_safety_timeout())
-                    if is_pipe:
-                        self._pcm_reader_task = asyncio.create_task(self._pcm_pipe_reader_loop(proc))
-                    self._live_stt_task = asyncio.create_task(self._live_transcribe_loop())
-                    if not defer_vision and not keep_screen and bool(self.settings.get("screen_vision_enabled", True)):
-                        self._screen_capture_task = asyncio.create_task(self._prefetch_voice_screen_snapshot())
-                    decky.logger.info(f"Native voice capture started ({backend_name}, pipe={is_pipe})")
-                    return {"ok": True, "backend": backend_name}
-                except Exception as exc:
-                    last_err = f"{backend_name} error: {exc}"
+        if not candidates:
+            return {"ok": False, "fallback_web": True, "error": "No SteamOS native audio recorder found."}
+
+        last_err = "Audio recorder failed to start."
+        for backend_name, is_pipe, base_cmd in candidates:
+            tmp_path = ""
+            cmd = list(base_cmd)
+            if not is_pipe:
+                fd, tmp_path = tempfile.mkstemp(prefix="deck_assist_", suffix=".wav")
+                os.close(fd)
+                cmd.append(tmp_path)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    env=env,
+                    stdout=asyncio.subprocess.PIPE if is_pipe else asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=262144,
+                )
+                await asyncio.sleep(0.02)
+                if proc.returncode is not None:
+                    err_out = ""
+                    try:
+                        err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.3)
+                        err_out = err_bytes.decode("utf-8", errors="ignore").strip()
+                    except Exception:
+                        pass
+                    last_err = f"{backend_name} exited ({proc.returncode}): {err_out[:120]}"
                     decky.logger.warning(last_err)
                     if tmp_path:
                         try:
                             os.unlink(tmp_path)
                         except OSError:
                             pass
+                    continue
+                self._voice_proc = proc
+                self._voice_pcm_path = tmp_path
+                self._voice_is_pipe = is_pipe
+                self._voice_pcm_buf.clear()
+                self._voice_backend = backend_name
+                self._voice_live_transcript = ""
+                self._voice_live_level = 0
+                self._voice_speech_detected = False
+                self._voice_last_stt_bytes = 0
+                self._live_stt_inflight = False
+                self._ws_audio_queue = asyncio.Queue(maxsize=256) if is_pipe else None
+                self._voice_new_audio_event = asyncio.Event()
+                self._voice_state = "recording"
+                if not keep_screen:
+                    self._clear_screen_snapshot()
+                self._voice_timeout_task = asyncio.create_task(self._voice_safety_timeout())
+                if is_pipe:
+                    self._pcm_reader_task = asyncio.create_task(self._pcm_pipe_reader_loop(proc))
+                self._live_stt_task = asyncio.create_task(self._live_transcribe_loop())
+                if not defer_vision and not keep_screen and bool(self.settings.get("screen_vision_enabled", True)):
+                    self._screen_capture_task = asyncio.create_task(self._prefetch_voice_screen_snapshot())
+                decky.logger.info(f"Native voice capture started ({backend_name}, pipe={is_pipe})")
+                return {"ok": True, "backend": backend_name}
+            except Exception as exc:
+                last_err = f"{backend_name} error: {exc}"
+                decky.logger.warning(last_err)
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
-            return {"ok": False, "fallback_web": True, "error": last_err}
+        return {"ok": False, "fallback_web": True, "error": last_err}
 
     async def _collect_native_wav_b64(self, await_screen_task: bool = False) -> tuple:
         async with self._voice_lock:
@@ -1311,14 +1370,19 @@ class Plugin:
             if boosted_pcm is not pcm_part:
                 audio_b64 = base64.b64encode(pcm16_to_wav(boosted_pcm, 16000)).decode("ascii")
 
+        self._retry_voice_audio_b64 = audio_b64
+        self._retry_voice_audio_mime = mime_type or "audio/wav"
+        self._retry_voice_transcript = ""
+        self._retry_voice_is_game = bool(is_game)
+
         audio_part = {"inlineData": {"mimeType": mime_type, "data": audio_b64}}
         clean_hint = clean_transcript_text(live_hint)
         cleaned = ""
         transcribe_succeeded = False
-        # When live WS already captured words, run 1 quick polish attempt (4.0s) and fall back immediately on 503/timeout.
+        # When live WS already captured words, run 1 quick polish attempt (2.6s) and fall back immediately on 503/timeout.
         # Otherwise run up to 3 fast jittered waves so transient STT 503s recover before falling back to multimodal audio.
         stt_delays = (0.0,) if len(clean_hint) >= 2 else (0.0, 0.25, 0.65)
-        stt_timeout = 4.0 if len(clean_hint) >= 2 else 6.5
+        stt_timeout = 2.6 if len(clean_hint) >= 2 else 6.5
 
         for attempt, delay_sec in enumerate(stt_delays):
             if attempt > 0:
@@ -1346,7 +1410,7 @@ class Plugin:
                     self._voice_state = "idle"
                     self._voice_last_error = format_gemini_error(msg)
                     self._voice_seq += 1
-                    return {"error": self._voice_last_error}
+                    return {"error": self._voice_last_error, "can_retry_last": True}
                 self._gemini.mark_model_cooldown("gemini-3.5-transcribe", msg)
                 decky.logger.warning(f"gemini-3.5-transcribe attempt {attempt + 1} failed ({msg})")
                 if is_quota_error(msg) or not is_transient_error(msg):
@@ -1357,10 +1421,11 @@ class Plugin:
                 if clean_hint:
                     cleaned = clean_hint
                 else:
+                    self._clear_retry_voice_payload()
                     self._voice_state = "idle"
                     self._voice_last_error = "No clear speech detected. Speak closer to the mic or raise sensitivity."
                     self._voice_seq += 1
-                    return {"error": self._voice_last_error}
+                    return {"error": self._voice_last_error, "can_retry_last": False}
         elif clean_hint:
             cleaned = clean_hint
         else:
@@ -1373,6 +1438,7 @@ class Plugin:
                 "needs_audio_fallback": True,
             }
 
+        self._retry_voice_transcript = cleaned
         vision_enabled = bool(self.settings.get("screen_vision_enabled", True))
         needs_vision = bool(vision_enabled and should_capture_vision(cleaned, is_game=is_game))
         return {
@@ -1459,6 +1525,8 @@ class Plugin:
 
             if cleaned:
                 self._pending_voice_audio_b64 = ""
+                self._retry_voice_transcript = cleaned
+                self._retry_voice_is_game = bool(is_game)
                 text_prompt = "\n\n".join(
                     part
                     for part in (
@@ -1476,12 +1544,13 @@ class Plugin:
                     True,
                     ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                     TIP_RESPONSE_SCHEMA,
-                    6.5,
+                    9.5,
                 )
                 tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
                 if can_retry_screen and tip_data.get("needsScreen"):
                     return {"ok": True, "needs_screen_retry": True, "transcript": cleaned}
                 self._record_history_turn(resolved_title, cleaned, tip_data["tip"], tip_data["contextScope"])
+                self._clear_retry_voice_payload()
                 self._voice_last_transcript = cleaned
                 self._voice_last_tip = tip_data
                 self._voice_last_error = ""
@@ -1496,8 +1565,11 @@ class Plugin:
                 self._voice_state = "idle"
                 self._voice_last_error = "No spoken question available. Please try asking again."
                 self._voice_seq += 1
-                return {"error": self._voice_last_error}
+                return {"error": self._voice_last_error, "can_retry_last": bool(self._retry_voice_transcript or self._retry_voice_audio_b64)}
 
+            self._retry_voice_audio_b64 = pending_audio
+            self._retry_voice_audio_mime = pending_mime
+            self._retry_voice_is_game = bool(is_game)
             audio_part = {"inlineData": {"mimeType": pending_mime, "data": pending_audio}}
             voice_prompt = "\n".join(
                 part
@@ -1517,7 +1589,7 @@ class Plugin:
                 True,
                 ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                 VOICE_RESPONSE_SCHEMA,
-                9.0,
+                9.5,
             )
             cleaned_mm = ""
             try:
@@ -1527,15 +1599,18 @@ class Plugin:
             except Exception:
                 cleaned_mm = ""
             if not cleaned_mm or "[inaudible]" in cleaned_mm.lower() or len(cleaned_mm) < 2:
+                self._clear_retry_voice_payload()
                 self._voice_state = "idle"
                 self._voice_last_error = "No clear speech detected. Speak closer to the mic or raise sensitivity."
                 self._voice_seq += 1
-                return {"error": self._voice_last_error}
+                return {"error": self._voice_last_error, "can_retry_last": False}
 
             tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
             if can_retry_screen and tip_data.get("needsScreen"):
+                self._retry_voice_transcript = cleaned_mm
                 return {"ok": True, "needs_screen_retry": True, "transcript": cleaned_mm}
             self._record_history_turn(resolved_title, cleaned_mm, tip_data["tip"], tip_data["contextScope"])
+            self._clear_retry_voice_payload()
             self._voice_last_transcript = cleaned_mm
             self._voice_last_tip = tip_data
             self._voice_last_error = ""
@@ -1547,9 +1622,66 @@ class Plugin:
             self._voice_state = "idle"
             self._voice_last_error = format_gemini_error(str(exc))
             self._voice_seq += 1
-            return {"error": self._voice_last_error}
+            return {
+                "error": self._voice_last_error,
+                "can_retry_last": bool(self._retry_voice_transcript or self._retry_voice_audio_b64),
+            }
         finally:
             self._pending_voice_audio_b64 = ""
+
+    async def retry_last_voice_assist(
+        self,
+        game_title: str = "",
+        game_context_json: str = "",
+        force_vision: bool = False,
+        allow_screen_retry: bool = True,
+    ):
+        if not self._get_api_key():
+            self._voice_state = "idle"
+            return {"error": "Gemini API key not set. Open Gemini API Key below to add your key."}
+        if self._retry_voice_transcript:
+            if not force_vision and allow_screen_retry and bool(self.settings.get("screen_vision_enabled", True)):
+                if should_capture_vision(self._retry_voice_transcript, is_game=self._retry_voice_is_game):
+                    has_fresh_shot = bool(self._voice_screen_b64 and (time.monotonic() - self._voice_screen_ts) <= 15.0)
+                    if not has_fresh_shot:
+                        return {
+                            "ok": True,
+                            "needs_screen_retry": True,
+                            "transcript": self._retry_voice_transcript,
+                        }
+            return await self.complete_voice_assist(
+                self._retry_voice_transcript,
+                game_title,
+                "",
+                game_context_json,
+                force_vision,
+                allow_screen_retry,
+            )
+        if self._retry_voice_audio_b64:
+            stage1 = await self._prepare_audio_transcript_stage(
+                self._retry_voice_audio_b64,
+                self._retry_voice_audio_mime,
+                "",
+                is_game=self._retry_voice_is_game,
+            )
+            if not stage1.get("ok") or stage1.get("error"):
+                return stage1
+            resolved_tx = str(stage1.get("transcript") or "").strip()
+            if stage1.get("needs_vision") and not force_vision and allow_screen_retry:
+                return {
+                    "ok": True,
+                    "needs_screen_retry": True,
+                    "transcript": resolved_tx,
+                }
+            return await self.complete_voice_assist(
+                resolved_tx,
+                game_title,
+                "",
+                game_context_json,
+                force_vision,
+                allow_screen_retry,
+            )
+        return {"error": "No previous voice question to retry. Tap Ask Gemini by Voice to speak again.", "can_retry_last": False}
 
     async def stop_native_voice_capture(
         self,
@@ -1682,7 +1814,7 @@ class Plugin:
                     True,
                     ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                     TIP_RESPONSE_SCHEMA,
-                    6.5,
+                    9.5,
                 )
                 tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
                 self._record_history_turn(resolved_title, cleaned, tip_data["tip"], tip_data["contextScope"])
@@ -1712,7 +1844,7 @@ class Plugin:
                     True,
                     ("gemini-4-hydrogen", "gemini-3.1-flash-lite"),
                     VOICE_RESPONSE_SCHEMA,
-                    9.0,
+                    9.5,
                 )
             except Exception as exc:
                 if transcribe_err and is_auth_error(str(transcribe_err)):

@@ -126,6 +126,7 @@ If you prefer copying the folder manually:
 3. Speak your question into the Steam Deck microphone (you'll see the **mic meter** move and **live words** appear as you talk).
    - Tap **Retry Voice** if you stumbled over a word and want to start the recording over cleanly.
 4. Press **A** on **Stop & Send**.
+   - If a temporary network drop interrupts a turn, tap **Retry Last Question** to resend your captured question in one tap without re-speaking.
 5. If your question asks about something visual on screen (and **Screen Vision Context** is enabled), Deck Assist will briefly tuck the menu aside for ~0.4 seconds to grab a clean screenshot, then reopen automatically with your answer.
 6. **Reading Long Answers With the D-Pad**:
    - Press **D-Pad Down** onto the **Assistant Response** box so its blue focus border lights up.

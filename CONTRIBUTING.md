@@ -25,7 +25,7 @@ To keep GitHub history clean and accessible to non-technical users:
    - Move items from `[Unreleased]` in `CHANGELOG.md` into a new dated `## [X.Y.Z] - YYYY-MM-DD` heading.
    - Commit and push a matching git tag:
      ```bash
-     git tag v1.0.1
+     git tag v1.0.2
      git push origin main --tags
      ```
-   - Pushing a `v*` tag automatically triggers `.github/workflows/release.yml` to validate, build `dist/index.js`, package `deck-assist-v1.0.1.zip`, and publish the GitHub Release.
+   - Pushing a `v*` tag automatically triggers `.github/workflows/release.yml` to validate, build `dist/index.js`, package `deck-assist-v1.0.2.zip`, and publish the GitHub Release.

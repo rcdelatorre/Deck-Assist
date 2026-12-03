@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Planned
+- Submit verified plugin PR to `SteamDeckHomebrew/decky-plugin-database` after committing `pnpm-lock.yaml` (pnpm v9).
+
+---
+
+## [1.0.2] - 2026-12-03
+
+### Changed
+- **SSE Streaming & Timeout Hardening (`py_modules/deck_assist/gemini_client.py`, `main.py`, `server.ts`, `src/App.tsx`)**:
+  - Switched Gemini answer generation (`:streamGenerateContent?alt=sse`) and web multimodal voice fallback calls (`generateContentStream`) to incremental SSE streaming with `thought`-part filtering and per-chunk watchdog resets (preventing 10s mid-response read timeouts).
+  - Replaced plain HTTPS socket opens with `_FastHTTPSConnection` (IPv4-first dual-stack TCP/TLS connect with `3.5s` connect cap, `TCP_NODELAY`, and `SO_KEEPALIVE`), added non-blocking idle keep-alive socket liveness checks (`18s` pool TTL) with automatic fresh-socket retry on stale pooled drops, and bumped executor concurrency to `12` workers with shared stream cancellation (`abort_event`).
+  - Added a `2.6s` post-recording STT polish cap when real-time live transcription already captured words, raised hedged answer budget to `30.0s` (`42.0s` client timeout in web simulator), and improved `format_gemini_error` to separate DNS/Wi-Fi reachability errors from upstream stalls.
+- **Consistent Retry Voice & One-Tap Post-Error Recovery (`main.py`, `src/api.ts`, `src/types.ts`, `src/index.tsx`, `src/utils/qamScroll.ts`, `src/hooks/useAudioSensitivity.ts`)**:
+  - Made native `reset_native_voice_capture` atomic under `_voice_lock` with `keep_recording_state` (preventing lock gaps and `idle` UI flicker), added `_voice_capture_epoch` isolation across `_live_ws_stream`, `_live_transcribe_loop`, and `_run_rest_preview_snapshot`, and added deterministic `ws_task` cancellation in `_live_transcribe_loop` so discarded live sessions or REST previews cannot bleed into a retried take.
+  - Added `retry_last_voice_assist`, `can_retry_last` payload tracking, D-Pad focus tracking (`voice-retry-last`), and the **Retry Last Question** button so failed turns can be retried in one tap without re-speaking.
+
+### Fixed
+- **Retry Voice Parity Across Plugin Web Audio & Web Simulator (`src/index.tsx`, `src/hooks/useAudioSensitivity.ts`)**:
+  - Fixed the Web Audio `recEpoch` stale-closure bug via `webLiveEpochRef` and serialized `startWebLiveStream()` onto `webLiveChainRef` during `handleResetVoice` (guarded by `resettingVoice`) so post-reset PCM streaming behaves identically to initial voice capture.
+  - Aligned the web simulator's **Retry Voice** (`resetRecording`) to tear down and reopen a clean Live WebSocket, SpeechRecognition session, and epoch-guarded `320ms` chunk fallback timer identically to `startRecording`.
+
+---
+
 ## [1.0.1] - 2026-12-03
 
 ### Changed
@@ -25,9 +48,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Fixed `ws_read_message` to respond immediately to mid-fragment RFC 6455 Ping (`0x9`) frames, handled `turnComplete` interim commits cleanly, and ensured `prepare_web_voice_assist` shuts down active Web Live stream tasks cleanly.
   - Fixed Web Audio capture sample-rate handling, live transcript reconciliation, and `voiceActionEpochRef` race protection in `src/index.tsx`.
 - Resolved GitHub Actions `pnpm/action-setup@v4` duplicate version conflict with `package.json` `packageManager`, updated `tsconfig.json` `moduleResolution` to `"bundler"`, and switched CI typechecking to `pnpm exec tsc --noEmit`.
-
-### Planned
-- Submit verified plugin PR to `SteamDeckHomebrew/decky-plugin-database` after committing `pnpm-lock.yaml` (pnpm v9).
 
 ---
 

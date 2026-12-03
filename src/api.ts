@@ -35,16 +35,20 @@ export const resetNativeVoiceCapture = callable<
 >("reset_native_voice_capture");
 export const stopAndTranscribeNative = callable<
   [boolean?],
-  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_audio_fallback?: boolean; error?: string }
+  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_audio_fallback?: boolean; error?: string; can_retry_last?: boolean }
 >("stop_and_transcribe_native");
 export const prepareWebVoiceAssist = callable<
   [string, string, string, boolean?],
-  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_audio_fallback?: boolean; error?: string }
+  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_audio_fallback?: boolean; error?: string; can_retry_last?: boolean }
 >("prepare_web_voice_assist");
 export const completeVoiceAssist = callable<
   [string, string, string, string, boolean?, boolean?],
-  { ok?: boolean; needs_screen_retry?: boolean; transcript?: string; tipData?: TipData; error?: string }
+  { ok?: boolean; needs_screen_retry?: boolean; transcript?: string; tipData?: TipData; error?: string; can_retry_last?: boolean }
 >("complete_voice_assist");
+export const retryLastVoiceAssist = callable<
+  [string, string, boolean?, boolean?],
+  { ok?: boolean; needs_screen_retry?: boolean; transcript?: string; tipData?: TipData; error?: string; can_retry_last?: boolean }
+>("retry_last_voice_assist");
 export const getVoiceState = callable<[], VoiceStatePayload>("get_voice_state");
 export const transcribeLivePreview = callable<[string, string], { ok?: boolean; transcript?: string }>(
   "transcribe_live_preview"
