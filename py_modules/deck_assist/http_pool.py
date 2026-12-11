@@ -1,0 +1,446 @@
+"""Thread-safe keep-alive HTTPS socket pool, IPv4-first TLS connect, and incremental SSE stream parser."""
+
+import http.client
+import json
+import os
+import select
+import socket
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from .config_loader import GEMINI_CONFIG
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    ca_candidates = [
+        os.environ.get("SSL_CERT_FILE", "").strip(),
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ]
+    valid_files = [c for c in ca_candidates if c and os.path.isfile(c)]
+    deduped: List[str] = []
+    for cand in valid_files:
+        if cand not in deduped:
+            deduped.append(cand)
+
+    ctx = ssl.create_default_context(cafile=deduped[0] if deduped else None)
+    for extra in deduped[1:]:
+        try:
+            ctx.load_verify_locations(cafile=extra)
+        except (OSError, ssl.SSLError):
+            pass
+    if os.path.isdir("/etc/ssl/certs"):
+        try:
+            ctx.load_verify_locations(capath="/etc/ssl/certs")
+        except (OSError, ssl.SSLError):
+            pass
+    cur_env_ca = os.environ.get("SSL_CERT_FILE", "").strip()
+    if deduped and (not cur_env_ca or not os.path.isfile(cur_env_ca)):
+        os.environ["SSL_CERT_FILE"] = deduped[0]
+    return ctx
+
+
+class _FastHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection with IPv4-first dual-stack TCP/TLS connect and explicit connect timeout."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int = 443,
+        connect_timeout: float = 3.5,
+        io_timeout: float = 10.0,
+        context: Optional[ssl.SSLContext] = None,
+    ):
+        super().__init__(host, port=port, timeout=io_timeout, context=context)
+        self._connect_timeout = max(0.5, float(connect_timeout))
+        self._io_timeout = max(0.5, float(io_timeout))
+        self._tls_ctx = context
+
+    def connect(self) -> None:
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        infos.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+        last_exc: Optional[BaseException] = None
+        for idx, (af, socktype, proto, _, sa) in enumerate(infos[:4]):
+            raw_sock = None
+            try:
+                raw_sock = socket.socket(af, socktype, proto)
+                per_addr_timeout = self._connect_timeout if idx == 0 else min(self._connect_timeout, 2.5)
+                raw_sock.settimeout(per_addr_timeout)
+                try:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                except OSError:
+                    pass
+                raw_sock.connect(sa)
+                ctx = self._tls_ctx or getattr(self, "_context", None) or ssl.create_default_context()
+                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+                tls_sock.settimeout(self._io_timeout)
+                self.sock = tls_sock
+                return
+            except Exception as exc:
+                last_exc = exc
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+        if last_exc is not None:
+            raise last_exc
+        raise OSError(f"Unable to resolve {self.host}:{self.port}")
+
+
+class PooledHttpsTransport:
+    """LIFO keep-alive HTTPS transport pool with idle socket checks and SSE decoding."""
+
+    POOL_IDLE_TTL_SEC = float(GEMINI_CONFIG["timeouts"]["poolIdleTtlSec"])
+    POOL_MAX_SIZE = 6
+
+    def __init__(self, host: str = "generativelanguage.googleapis.com", port: int = 443):
+        self.api_host = host
+        self.api_port = int(port)
+        self.ssl_context = build_ssl_context()
+        self._lock = threading.Lock()
+        self._idle_conns: List[Tuple[_FastHTTPSConnection, float]] = []
+
+    @staticmethod
+    def _close_conn_quiet(conn: Optional[http.client.HTTPSConnection]) -> None:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _is_conn_alive(conn: Optional[http.client.HTTPSConnection]) -> bool:
+        sock = getattr(conn, "sock", None)
+        if sock is None:
+            return False
+        try:
+            state = getattr(conn, "_HTTPConnection__state", None)
+            if state is not None and state != getattr(http.client, "_CS_IDLE", state):
+                return False
+            if sock.fileno() < 0:
+                return False
+            if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                return False
+            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+            if rlist or xlist:
+                return False
+            if getattr(sock, "pending", None) and sock.pending() > 0:
+                return False
+            return True
+        except Exception:
+            return False
+
+    def clear_idle(self) -> None:
+        with self._lock:
+            conns = [c for c, _ in self._idle_conns]
+            self._idle_conns.clear()
+        for conn in conns:
+            self._close_conn_quiet(conn)
+
+    def acquire(
+        self,
+        timeout_sec: float,
+        connect_timeout_sec: float = 3.5,
+        force_fresh: bool = False,
+    ) -> Tuple[_FastHTTPSConnection, bool]:
+        now = time.monotonic()
+        reused: Optional[_FastHTTPSConnection] = None
+        stale: List[_FastHTTPSConnection] = []
+        if not force_fresh:
+            with self._lock:
+                while self._idle_conns:
+                    cand, ts = self._idle_conns.pop()
+                    if (now - ts) <= self.POOL_IDLE_TTL_SEC and self._is_conn_alive(cand):
+                        reused = cand
+                        break
+                    stale.append(cand)
+        for s in stale:
+            self._close_conn_quiet(s)
+        if reused is not None:
+            try:
+                if reused.sock is not None:
+                    reused.sock.settimeout(timeout_sec)
+                return (reused, True)
+            except Exception:
+                self._close_conn_quiet(reused)
+        conn = _FastHTTPSConnection(
+            self.api_host,
+            port=self.api_port,
+            connect_timeout=connect_timeout_sec,
+            io_timeout=timeout_sec,
+            context=self.ssl_context,
+        )
+        conn.connect()
+        return (conn, False)
+
+    def release(self, conn: Optional[_FastHTTPSConnection]) -> None:
+        if conn is None or not self._is_conn_alive(conn):
+            self._close_conn_quiet(conn)
+            return
+        dropped: Optional[_FastHTTPSConnection] = None
+        with self._lock:
+            if len(self._idle_conns) >= self.POOL_MAX_SIZE:
+                dropped, _ = self._idle_conns.pop(0)
+            self._idle_conns.append((conn, time.monotonic()))
+        if dropped is not None:
+            self._close_conn_quiet(dropped)
+
+    def warm(self) -> bool:
+        try:
+            with self._lock:
+                has_warm = any(
+                    (time.monotonic() - ts) <= 12.0 and self._is_conn_alive(c)
+                    for c, ts in self._idle_conns
+                )
+            if has_warm:
+                return True
+            conn, _ = self.acquire(3.5, connect_timeout_sec=3.5)
+            self.release(conn)
+            return True
+        except Exception:
+            return False
+
+    def verify_api_key_sync(self, candidate: str) -> Dict[str, Any]:
+        clean = candidate.strip()
+        if clean.startswith("ya29."):
+            return {"ok": False, "error": "Enter a Gemini API key (starts with AIza...), not an OAuth token."}
+        url = f"https://{self.api_host}:{self.api_port}/v1beta/models?pageSize=1"
+        req = urllib.request.Request(url, method="GET", headers={"x-goog-api-key": clean})
+        try:
+            with urllib.request.urlopen(req, timeout=12, context=self.ssl_context) as resp:
+                if resp.status == 200:
+                    return {"ok": True}
+        except urllib.error.HTTPError as http_err:
+            err_raw = http_err.read().decode("utf-8", errors="ignore")
+            detail = err_raw[:160]
+            try:
+                parsed = json.loads(err_raw)
+                detail = parsed.get("error", {}).get("message", detail)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+            return {"ok": False, "error": f"Rejected by Gemini API (HTTP {http_err.code}): {detail}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Unable to reach Google Gemini API: {exc}"}
+        return {"ok": False, "error": "Unexpected response verifying Gemini API key."}
+
+    @staticmethod
+    def extract_candidate_text(payload_obj: Dict[str, Any]) -> str:
+        candidates = payload_obj.get("candidates") or []
+        if not candidates:
+            return ""
+        resp_parts = candidates[0].get("content", {}).get("parts", [])
+        chunks: List[str] = []
+        for part in resp_parts:
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought"):
+                continue
+            txt = part.get("text")
+            if txt:
+                chunks.append(txt)
+        return "".join(chunks)
+
+    @classmethod
+    def flush_sse_event(
+        cls,
+        event_lines: List[str],
+        text_parts: List[str],
+        state: Dict[str, Any],
+    ) -> None:
+        if not event_lines:
+            return
+        data_str = "\n".join(event_lines).strip()
+        event_lines.clear()
+        if not data_str or data_str == "[DONE]":
+            return
+        state["saw_event"] = True
+        try:
+            obj = json.loads(data_str)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return
+        if not isinstance(obj, dict):
+            return
+        if "error" in obj and isinstance(obj["error"], dict):
+            err_info = obj["error"]
+            code = err_info.get("code", 500)
+            status = err_info.get("status", "")
+            message = err_info.get("message", data_str[:200])
+            raise RuntimeError(f"Gemini HTTP {code}: {status} {message}".strip())
+        pf = obj.get("promptFeedback")
+        if isinstance(pf, dict) and pf.get("blockReason"):
+            state["block_reason"] = str(pf.get("blockReason"))
+        if obj.get("candidates"):
+            state["saw_candidate"] = True
+            delta = cls.extract_candidate_text(obj)
+            if delta:
+                text_parts.append(delta)
+
+    def post_request(
+        self,
+        path: str,
+        api_key: str,
+        payload: Dict[str, Any],
+        first_byte_timeout_sec: float = 9.5,
+        stream_cap_sec: float = 16.5,
+        expect_sse: bool = True,
+        abort_event: Optional[threading.Event] = None,
+    ) -> str:
+        body_bytes = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json" if expect_sse else "application/json",
+            "Connection": "keep-alive",
+            "x-goog-api-key": api_key,
+        }
+        started_at = time.monotonic()
+        total_deadline = started_at + max(float(stream_cap_sec), float(first_byte_timeout_sec), 2.5)
+
+        for attempt in range(2):
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("Aborted: request superseded")
+            remaining_total = total_deadline - time.monotonic()
+            if remaining_total <= 0.4:
+                raise TimeoutError("Gemini request timed out")
+            per_io_timeout = min(max(1.0, float(first_byte_timeout_sec)), remaining_total)
+            conn: Optional[_FastHTTPSConnection] = None
+            used_pooled = False
+            saw_any_response_bytes = False
+            try:
+                conn, used_pooled = self.acquire(
+                    per_io_timeout,
+                    connect_timeout_sec=min(3.5, max(1.0, remaining_total * 0.5)),
+                    force_fresh=(attempt > 0),
+                )
+                if conn.sock is not None:
+                    conn.sock.settimeout(per_io_timeout)
+                conn.request("POST", path, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+                ctype = (resp.getheader("Content-Type") or "").lower()
+
+                if resp.status >= 400:
+                    raw_err = resp.read()
+                    self._close_conn_quiet(conn)
+                    err_text = raw_err.decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"Gemini HTTP {resp.status}: {err_text[:220]}")
+
+                if expect_sse and "text/event-stream" in ctype or (
+                    expect_sse and "application/json" not in ctype and ":streamgeneratecontent" in path.lower()
+                ):
+                    raw_buf = bytearray()
+                    event_lines: List[str] = []
+                    text_parts: List[str] = []
+                    sse_state: Dict[str, Any] = {"saw_event": False, "saw_candidate": False, "block_reason": ""}
+                    while True:
+                        if abort_event is not None and abort_event.is_set():
+                            self._close_conn_quiet(conn)
+                            raise RuntimeError("Aborted: request superseded")
+                        rem = total_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise TimeoutError("Gemini response stream timed out")
+                        chunk_timeout = min(
+                            max(1.0, float(first_byte_timeout_sec))
+                            if not sse_state["saw_event"]
+                            else min(8.5, max(2.0, float(first_byte_timeout_sec))),
+                            max(0.5, rem),
+                        )
+                        if conn.sock is not None:
+                            conn.sock.settimeout(chunk_timeout)
+                        chunk = resp.read1(8192)
+                        if not chunk:
+                            break
+                        saw_any_response_bytes = True
+                        raw_buf.extend(chunk)
+                        while True:
+                            nl = raw_buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            line = bytes(raw_buf[:nl]).rstrip(b"\r").decode("utf-8", errors="replace")
+                            del raw_buf[: nl + 1]
+                            if line == "":
+                                self.flush_sse_event(event_lines, text_parts, sse_state)
+                            elif line.startswith("data:"):
+                                event_lines.append(line[5:].lstrip())
+                    if raw_buf:
+                        tail_line = bytes(raw_buf).rstrip(b"\r").decode("utf-8", errors="replace")
+                        if tail_line.startswith("data:"):
+                            event_lines.append(tail_line[5:].lstrip())
+                    self.flush_sse_event(event_lines, text_parts, sse_state)
+                    if resp.isclosed():
+                        self.release(conn)
+                    else:
+                        self._close_conn_quiet(conn)
+                    if not sse_state["saw_candidate"] and not text_parts:
+                        if sse_state["block_reason"]:
+                            raise RuntimeError(f"Gemini blocked response ({sse_state['block_reason']})")
+                        raise RuntimeError("Gemini returned no candidates")
+                    text_out = "".join(text_parts).strip()
+                    if not text_out:
+                        raise RuntimeError("Gemini returned empty response")
+                    return text_out
+
+                raw = resp.read()
+                saw_any_response_bytes = bool(raw)
+                self.release(conn)
+                body = json.loads(raw.decode("utf-8"))
+                candidates = body.get("candidates") or []
+                if not candidates:
+                    raise RuntimeError("Gemini returned no candidates")
+                text_out = self.extract_candidate_text(body).strip()
+                if not text_out:
+                    raise RuntimeError("Gemini returned empty response")
+                return text_out
+            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
+                self._close_conn_quiet(conn)
+                is_immediate_drop = isinstance(
+                    exc, (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)
+                )
+                if attempt == 0 and not saw_any_response_bytes and (used_pooled or is_immediate_drop):
+                    if (total_deadline - time.monotonic()) > 1.5:
+                        continue
+                raise
+        raise RuntimeError("HTTPS keep-alive request failed")
+
+    def post_json(self, path: str, api_key: str, payload: Dict[str, Any], timeout_sec: float = 10.0) -> Dict[str, Any]:
+        body_bytes = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+            "x-goog-api-key": api_key,
+        }
+        deadline = time.monotonic() + max(float(timeout_sec), 2.0)
+        for attempt in range(2):
+            rem = deadline - time.monotonic()
+            if rem <= 0.4:
+                raise TimeoutError("Gemini request timed out")
+            conn: Optional[_FastHTTPSConnection] = None
+            used_pooled = False
+            try:
+                conn, used_pooled = self.acquire(min(float(timeout_sec), rem), force_fresh=(attempt > 0))
+                conn.request("POST", path, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    self._close_conn_quiet(conn)
+                    err_text = raw.decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"Gemini HTTP {resp.status}: {err_text[:220]}")
+                self.release(conn)
+                return json.loads(raw.decode("utf-8"))
+            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
+                self._close_conn_quiet(conn)
+                is_immediate_drop = isinstance(
+                    exc, (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)
+                )
+                if attempt == 0 and (used_pooled or is_immediate_drop) and (deadline - time.monotonic()) > 1.2:
+                    continue
+                raise
+        raise RuntimeError("HTTPS keep-alive request failed")

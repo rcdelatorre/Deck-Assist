@@ -7,7 +7,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Planned
-- Submit verified plugin PR to `SteamDeckHomebrew/decky-plugin-database` after committing `pnpm-lock.yaml` (pnpm v9).
+- Complete SteamOS Stable & Beta hardware sign-off and submit verified PR to `SteamDeckHomebrew/decky-plugin-database` with `pnpm-lock.yaml` committed.
+
+---
+
+## [1.0.3] - 2026-12-11
+
+### Changed
+- **Modular Open-Source Architecture & Shared Config (`py_modules/deck_assist/`, `src/`)**:
+  - Split monolithic `main.py` and `voice_session.py` into single-responsibility stdlib modules (`config_loader.py`, `prompting.py`, `http_pool.py`, `live_ws.py`, `gemini_client.py`, `settings_store.py`, `native_capture.py`, `qa_pipeline.py`, `voice_session.py`) driven directly by `gemini_config.json`.
+  - Modularized plugin React frontend (`src/state/qamStore.ts`, `src/hooks/useWebAudioCapture.ts`, `src/hooks/useQamFocusNavigation.ts`, `src/hooks/useVoiceAssistantActions.ts`, `src/components/*`) and enabled strict `"noImplicitAny": true` in `tsconfig.json`.
+- **Lifecycle, Security & Store Metadata Hardening**:
+  - Tracked and deterministically cancelled background asyncio tasks in `_unload()` and `WifiKeyReceiver.stop()`.
+  - Aligned `plugin.json` and `package.json` maintainer metadata (`"author": "rcdelatorre"`), added `"typecheck"` npm script, added `THIRD_PARTY_NOTICES.md`, and added release-tag checks for `assets/store-banner.png`.
+
+### Added
+- **Automated Zero-Dependency Backend Test Suite (`tests/`)**:
+  - Added Python `unittest` suites covering `audio_dsp`, `gemini_client`, `settings_store`, `voice_session`, `steam_context`, `screen_vision`, and `wifi_key_server`, executed automatically by GitHub Actions CI.
 
 ---
 

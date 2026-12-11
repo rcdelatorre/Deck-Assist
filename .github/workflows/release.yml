@@ -27,6 +27,12 @@ jobs:
         run: |
           python -m py_compile main.py py_modules/deck_assist/*.py
 
+      - name: Run Python backend unit tests
+        run: |
+          if [ -d tests ]; then
+            python -m unittest discover -s tests -v
+          fi
+
       - name: Validate plugin.json for Decky Store rules
         run: |
           python - <<'PY'
@@ -62,13 +68,18 @@ jobs:
       - name: Build production dist/index.js
         run: pnpm run build
 
+      - name: Verify Store banner asset on tag release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          test -f assets/store-banner.png || (echo "Missing assets/store-banner.png required by plugin.json publish.image" && exit 1)
+
       - name: Package clean Decky install archive
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           VERSION="${GITHUB_REF_NAME}"
           PKG_DIR="release_stage/deck-assist"
           mkdir -p "${PKG_DIR}"
-          cp plugin.json package.json main.py README.md CHANGELOG.md LICENSE "${PKG_DIR}/"
+          cp plugin.json package.json main.py README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md "${PKG_DIR}/"
           cp -r py_modules dist "${PKG_DIR}/"
           find "${PKG_DIR}" -name "__pycache__" -type d -exec rm -rf {} +
           (cd release_stage && zip -r "../deck-assist-${VERSION}.zip" deck-assist)

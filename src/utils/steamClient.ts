@@ -1,6 +1,7 @@
 import { Router } from "@decky/ui";
+import type { ActiveGameInfo } from "../types";
 
-export function collectSteamClientContext(): Record<string, any> {
+export function collectSteamClientContext(): Partial<ActiveGameInfo> {
   const w = window as any;
   let title = "";
   let appid = 0;
@@ -25,7 +26,7 @@ export function collectSteamClientContext(): Record<string, any> {
     }
   } catch {}
 
-  const meta: Record<string, any> = { title, appid };
+  const meta: Partial<ActiveGameInfo> = { title, appid };
 
   if (appid > 0) {
     try {
@@ -71,8 +72,8 @@ export function collectSteamClientContext(): Record<string, any> {
         }
         if (Array.isArray(details.vecDLC)) {
           const dlcs = details.vecDLC
-            .filter((d: any) => d?.bInstalled !== false && d?.strName)
-            .map((d: any) => String(d.strName).trim())
+            .filter((d: { bInstalled?: boolean; strName?: unknown }) => d?.bInstalled !== false && d?.strName)
+            .map((d: { strName?: unknown }) => String(d.strName).trim())
             .filter(Boolean)
             .slice(0, 6);
           if (dlcs.length > 0) meta.installedDlcs = dlcs;
@@ -101,7 +102,7 @@ export function collectSteamClientContext(): Record<string, any> {
 
   try {
     const perfState = w.SystemPerfStore?.msgState || w.SystemPerfStore || {};
-    const perf: Record<string, any> = {};
+    const perf: NonNullable<ActiveGameInfo["performance"]> = {};
     const fps = Number(perfState.fps_limit || 0);
     if (fps > 0) perf.fpsLimit = fps;
     const hz = Number(perfState.display_refresh_rate || perfState.refresh_rate || 0);

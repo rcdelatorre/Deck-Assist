@@ -1,0 +1,67 @@
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py_modules")))
+
+from deck_assist.settings_store import ConversationHistory, SettingsStore
+
+
+class SettingsStoreTests(unittest.TestCase):
+    def test_mask_secret(self):
+        self.assertEqual(SettingsStore.mask_secret(""), "")
+        self.assertEqual(SettingsStore.mask_secret("short"), "Configured")
+        self.assertEqual(SettingsStore.mask_secret("AIzaSyTestKey1234"), "AIza••••1234")
+
+    def test_load_save_atomic_and_update_clamping(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = os.path.join(tmpdir, "settings.json")
+                store = SettingsStore(cfg_path)
+                pub = store.apply_update({
+                    "mic_sensitivity": 140,
+                    "gemini_api_key": "AIzaSyExampleKey9999",
+                    "has_api_key": False,  # Read-only must be ignored
+                    "account_profile": {
+                        "assistant_style": "tactical",
+                        "spoiler_policy": "strict",
+                    },
+                })
+                self.assertEqual(pub["mic_sensitivity"], 100)
+                self.assertEqual(pub["gate_threshold"], 5)
+                self.assertTrue(pub["has_api_key"])
+                self.assertNotIn("gemini_api_key", pub)
+                self.assertEqual(pub["account_profile"]["assistant_style"], "tactical")
+
+                store.save_disk()
+                self.assertTrue(os.path.exists(cfg_path))
+                if os.name == "posix":
+                    mode = stat.S_IMODE(os.stat(cfg_path).st_mode)
+                    self.assertEqual(mode, 0o600)
+
+                reloaded = SettingsStore(cfg_path)
+                reloaded.load()
+                self.assertEqual(reloaded.get_api_key(), "AIzaSyExampleKey9999")
+                self.assertEqual(reloaded.get_mic_sensitivity(), 100)
+                self.assertEqual(reloaded.data["account_profile"]["spoiler_policy"], "strict")
+
+                with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaEnvOverrideKey"}, clear=False):
+                    self.assertEqual(reloaded.get_api_key(), "AIzaEnvOverrideKey")
+
+    def test_conversation_history_bounded(self):
+        history = ConversationHistory(max_turns=2)
+        history.record("GameA", "Q1", "A1", "game")
+        history.record("GameA", "Q2", "A2", "game")
+        history.record("GameB", "Q3", "A3", "game")
+        block = history.format_block()
+        self.assertNotIn("Q1", block)
+        self.assertIn("Q2", block)
+        self.assertIn("Q3", block)
+
+
+if __name__ == "__main__":
+    unittest.main()

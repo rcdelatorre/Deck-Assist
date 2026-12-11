@@ -201,9 +201,10 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
 
 ## Architecture
 
-- **Frontend (`src/`)**: Modular TypeScript + React UI using `@decky/api` & `@decky/ui` (`src/index.tsx`, `src/api.ts`, `src/types.ts`, `src/components/`, `src/utils/`).
-- **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules:
-  - `gemini_client.py` — Keep-alive HTTPS REST (`x-goog-api-key` header) + RFC 6455 Live WebSocket client & hedged model failover.
+- **Frontend (`src/`)**: Modular TypeScript + React UI (`"noImplicitAny": true`) using `@decky/api` & `@decky/ui` (`src/index.tsx`, `src/api.ts`, `src/types.ts`, `src/state/qamStore.ts`, `src/hooks/`, `src/components/`, `src/utils/`).
+- **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules driven by shared `gemini_config.json`:
+  - `gemini_client.py`, `http_pool.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` header), RFC 6455 Live WebSocket client & hedged model failover.
+  - `voice_session.py` & `native_capture.py` — Typed `VoiceState` state machine, native subprocess PCM capture, Live streaming & Retry Voice.
   - `steam_context.py` — Steam library VDF/ACF, non-Steam `shortcuts.vdf`, `/proc` process detection, and `/sys` hardware telemetry.
   - `screen_vision.py` — 4-tier compositor capture (`kmsgrab`, PipeWire GStreamer, Wayland `grim`, X11), black-frame rejection, and visual-intent gating.
   - `audio_dsp.py` — PCM16 WAV framing, silence trimming, speech gate, gain scaling, and PipeWire/Pulse environment resolution.
@@ -218,20 +219,22 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
 ```bash
 # Requires Node.js >= 18 and pnpm v9
 pnpm install
+pnpm run typecheck
 pnpm run build
 ```
 
 ### Preparing for `SteamDeckHomebrew/decky-plugin-database`
 
-1. **Commit `pnpm-lock.yaml` (pnpm v9)**: Run `pnpm install` with `pnpm@9` and commit the generated `pnpm-lock.yaml` so Decky Store CI can run `pnpm install --frozen-lockfile && pnpm run build`.
-2. **Host a Store Card Image**: Upload `assets/store-banner.png` (included in the repository template) to your GitHub repo and set `publish.image` in `plugin.json` to its direct raw PNG URL:
+1. **Commit `pnpm-lock.yaml` (pnpm v9)**: Run `pnpm install` locally with `pnpm@9` and commit the generated `pnpm-lock.yaml` so Decky Store CI can run `pnpm install --frozen-lockfile && pnpm run build`.
+2. **Commit `assets/store-banner.png`**: Ensure `assets/store-banner.png` (included in the exported GitHub repo archive) is committed on `main` so `publish.image` resolves cleanly:
    ```json
    "image": "https://raw.githubusercontent.com/rcdelatorre/Deck-Assist/main/assets/store-banner.png"
    ```
 3. **Production Verification Already Configured**:
-   - `plugin.json` uses `"flags": []` (non-root execution, debug disabled) and `"api_version": 1`.
+   - `plugin.json` uses `"flags": []` (non-root execution, debug disabled), `"api_version": 1`, and `"author": "rcdelatorre"`.
    - `LICENSE` is `Apache-2.0`.
    - Backend uses pure Python 3.11 stdlib under `py_modules/deck_assist/` (no `requirements.txt` or compiled wheels).
+4. **Hardware Testing**: Verify voice capture, Auto-Peek screen vision, and QR Wi-Fi key setup on SteamOS **Stable** and **Beta** before opening the `decky-plugin-database` PR.
 
 ---
 

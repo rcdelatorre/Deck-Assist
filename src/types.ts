@@ -1,3 +1,8 @@
+export type AssistantStyle = "concise" | "tactical" | "lore";
+export type SpoilerPolicy = "strict" | "balanced" | "full";
+export type VoiceState = "idle" | "recording" | "thinking";
+export type RecordingMode = "none" | "native" | "web";
+
 export const STYLE_OPTION_INFO = [
   {
     value: "concise",
@@ -39,6 +44,33 @@ export const SPOILER_OPTION_INFO = [
     detail: "Provides complete, unredacted answers including exact names, locations, secrets, and story details.",
   },
 ] as const;
+
+export interface AccountProfile {
+  gamer_tag: string;
+  spoiler_policy: SpoilerPolicy;
+  assistant_style: AssistantStyle;
+  custom_context: string;
+}
+
+export interface PluginSettingsData {
+  mic_sensitivity: number;
+  voice_activation_mode: "push_to_talk" | "continuous";
+  screen_vision_enabled: boolean;
+  last_focused_id?: string;
+  has_api_key?: boolean;
+  key_masked?: string;
+  gate_threshold?: number;
+  voice_state?: VoiceState;
+  account_profile: AccountProfile;
+}
+
+export interface PluginSettingsPatch {
+  mic_sensitivity?: number;
+  voice_activation_mode?: "push_to_talk" | "continuous";
+  screen_vision_enabled?: boolean;
+  last_focused_id?: string;
+  account_profile?: Partial<AccountProfile>;
+}
 
 export interface TipData {
   title: string;
@@ -89,7 +121,7 @@ export interface WifiInfo {
 }
 
 export interface VoiceStatePayload {
-  state: "idle" | "recording" | "thinking";
+  state: VoiceState;
   seq?: number;
   backend: string;
   live_transcript?: string;

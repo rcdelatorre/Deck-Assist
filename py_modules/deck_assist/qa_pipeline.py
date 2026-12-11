@@ -1,0 +1,273 @@
+"""Gemini transcription, multimodal fallback, and Stage 1/2 tip generation helpers."""
+
+import asyncio
+import base64
+import json
+import secrets
+from typing import Any, Dict, Optional, Tuple
+
+from .audio_dsp import (
+    apply_mic_sensitivity_gain,
+    clean_transcript_text,
+    extract_pcm_from_audio_bytes,
+    has_speech_in_pcm,
+    pcm16_to_wav,
+)
+from .config_loader import GEMINI_CONFIG
+from .gemini_client import (
+    GeminiClient,
+    VOICE_RESPONSE_SCHEMA,
+    build_system_instruction,
+    format_gemini_error,
+    is_auth_error,
+    is_quota_error,
+    is_transient_error,
+    normalize_profile_fields,
+    normalize_tip,
+    strip_json_fences,
+)
+from .settings_store import ConversationHistory
+
+
+def prepare_audio_for_stt(
+    audio_b64: str,
+    mime_type: str,
+    live_hint: str,
+    mic_sensitivity: int,
+    gate_threshold: int = 2,
+    enforce_gate: bool = False,
+) -> Tuple[str, str]:
+    """Validate audio speech gate and apply mic sensitivity gain boost."""
+    audio_bytes = base64.b64decode(audio_b64)
+    if mime_type == "audio/wav" and len(audio_bytes) > 46:
+        pcm_part = extract_pcm_from_audio_bytes(audio_bytes)
+        effective_gate = gate_threshold if enforce_gate else 2
+        has_speech, max_lvl, gate = has_speech_in_pcm(pcm_part, effective_gate)
+        if not has_speech and (enforce_gate or not clean_transcript_text(live_hint)):
+            if enforce_gate:
+                return (
+                    "",
+                    f"Audio stayed below your {gate}% sensitivity gate ({max_lvl}% peak). Raise Mic Sensitivity or speak closer.",
+                )
+            return (
+                "",
+                f"No microphone audio detected ({max_lvl}% peak). Check SteamOS mic input or raise Mic Sensitivity.",
+            )
+        boosted_pcm = apply_mic_sensitivity_gain(pcm_part, mic_sensitivity)
+        if boosted_pcm is not pcm_part:
+            audio_b64 = base64.b64encode(pcm16_to_wav(boosted_pcm, 16000)).decode("ascii")
+    return (audio_b64, "")
+
+
+async def transcribe_audio_clip(
+    gemini: GeminiClient,
+    audio_b64: str,
+    mime_type: str,
+    live_hint: str = "",
+    allow_retries: bool = True,
+    logger: Any = None,
+) -> Tuple[bool, str, Optional[Exception], Optional[str]]:
+    """Run Gemini STT transcription with optional live-hint polish timeout and retries."""
+    audio_part = {"inlineData": {"mimeType": mime_type, "data": audio_b64}}
+    clean_hint = clean_transcript_text(live_hint)
+    primary_stt = GeminiClient.TRANSCRIBE_REST_MODELS[0]
+    cleaned = ""
+    transcribe_err: Optional[Exception] = None
+
+    if allow_retries:
+        stt_delays: Tuple[float, ...] = (0.0,) if len(clean_hint) >= 2 else (0.0, 0.25, 0.65)
+        stt_timeout = float(GEMINI_CONFIG["timeouts"]["sttPolishCapSec"]) if len(clean_hint) >= 2 else 6.5
+    else:
+        if gemini.is_model_on_cooldown(primary_stt):
+            return (False, "", None, None)
+        stt_delays = (0.0,)
+        stt_timeout = 9.0
+
+    for attempt, delay_sec in enumerate(stt_delays):
+        if attempt > 0:
+            await asyncio.sleep(delay_sec + (secrets.randbelow(120) / 1000.0))
+        try:
+            t_raw = await asyncio.to_thread(
+                gemini.call_single_model_once,
+                primary_stt,
+                [
+                    audio_part,
+                    {
+                        "text": 'Transcribe this spoken audio verbatim. Output only the spoken words, or "[inaudible]" if silent or non-speech.'
+                    },
+                ],
+                "",
+                False,
+                None,
+                stt_timeout,
+            )
+            gemini.clear_model_cooldown(primary_stt)
+            cleaned = str(t_raw or "").strip().strip('"').strip("'")
+            return (True, cleaned, None, None)
+        except Exception as exc:
+            transcribe_err = exc
+            msg = str(exc)
+            if is_auth_error(msg):
+                return (False, "", exc, format_gemini_error(msg))
+            gemini.mark_model_cooldown(primary_stt, msg)
+            if logger is not None:
+                if allow_retries:
+                    logger.warning(f"{primary_stt} attempt {attempt + 1} failed ({msg})")
+                else:
+                    logger.warning(f"{primary_stt} failed ({msg}), trying multimodal fallback")
+            if not allow_retries or is_quota_error(msg) or not is_transient_error(msg):
+                break
+
+    return (False, cleaned, transcribe_err, None)
+
+
+def extract_transcript_from_voice_json(raw: str) -> str:
+    try:
+        parsed = json.loads(strip_json_fences(raw))
+        if isinstance(parsed, dict):
+            return str(parsed.get("transcript") or "").strip().strip('"').strip("'")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return ""
+
+
+async def run_text_qa_turn(
+    gemini: GeminiClient,
+    settings_data: Dict[str, Any],
+    history: ConversationHistory,
+    ctx: Dict[str, Any],
+    question_text: str,
+    scene_context: str = "",
+    shot_b64: str = "",
+    shot_mime: str = "",
+    vision_enabled: bool = True,
+    allow_screen_retry: bool = False,
+    schema: Optional[Dict[str, Any]] = None,
+    total_budget_sec: Optional[float] = None,
+    question_prefix: str = "Spoken player question",
+) -> Tuple[Dict[str, Any], bool]:
+    """Execute text-based Q&A against Gemini with optional vision frame and screen-retry check."""
+    resolved_title = ctx["title"]
+    is_game = bool(ctx["is_game"])
+    profile = settings_data.get("account_profile", {})
+    normalize_profile_fields(profile)
+    spoiler = profile.get("spoiler_policy", "balanced")
+    style = profile.get("assistant_style", "concise")
+
+    has_vision = bool(shot_b64 and vision_enabled)
+    can_retry_screen = bool(vision_enabled and allow_screen_retry and not has_vision)
+    image_part = (
+        {"inlineData": {"mimeType": shot_mime or "image/jpeg", "data": shot_b64}}
+        if has_vision
+        else None
+    )
+
+    sys_instr = build_system_instruction(
+        settings_data,
+        resolved_title,
+        scene_context,
+        is_game=is_game,
+        game_ctx=ctx,
+        has_vision=has_vision,
+        allow_screen_retry=can_retry_screen,
+    )
+    history_block = history.format_block()
+    text_prompt = "\n\n".join(
+        part
+        for part in (
+            history_block,
+            f'{question_prefix}: "{question_text}"',
+            f"Answer directly (Spoiler Policy: {spoiler}, Style: {style}).",
+        )
+        if part
+    )
+    parts: list = [image_part, {"text": text_prompt}] if image_part else [{"text": text_prompt}]
+    raw = await asyncio.to_thread(
+        gemini.call_model_sync,
+        parts,
+        sys_instr,
+        True,
+        GeminiClient.DEFAULT_MODELS,
+        schema,
+        total_budget_sec,
+    )
+    tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
+    if can_retry_screen and tip_data.get("needsScreen"):
+        return (tip_data, True)
+    history.record(resolved_title, question_text, tip_data["tip"], tip_data["contextScope"])
+    return (tip_data, False)
+
+
+async def run_multimodal_voice_qa_turn(
+    gemini: GeminiClient,
+    settings_data: Dict[str, Any],
+    history: ConversationHistory,
+    ctx: Dict[str, Any],
+    audio_b64: str,
+    audio_mime: str,
+    scene_context: str = "",
+    shot_b64: str = "",
+    shot_mime: str = "",
+    vision_enabled: bool = True,
+    allow_screen_retry: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """Transcribe and answer directly from audio in one multimodal Gemini call."""
+    resolved_title = ctx["title"]
+    is_game = bool(ctx["is_game"])
+    profile = settings_data.get("account_profile", {})
+    normalize_profile_fields(profile)
+    spoiler = profile.get("spoiler_policy", "balanced")
+    style = profile.get("assistant_style", "concise")
+
+    has_vision = bool(shot_b64 and vision_enabled)
+    can_retry_screen = bool(vision_enabled and allow_screen_retry and not has_vision)
+    image_part = (
+        {"inlineData": {"mimeType": shot_mime or "image/jpeg", "data": shot_b64}}
+        if has_vision
+        else None
+    )
+    audio_part = {"inlineData": {"mimeType": audio_mime, "data": audio_b64}}
+
+    sys_instr = build_system_instruction(
+        settings_data,
+        resolved_title,
+        scene_context,
+        is_game=is_game,
+        game_ctx=ctx,
+        has_vision=has_vision,
+        allow_screen_retry=can_retry_screen,
+    )
+    history_block = history.format_block()
+    voice_prompt = "\n".join(
+        part
+        for part in (
+            history_block,
+            "Listen carefully to the spoken human voice in this audio clip.",
+            'Set "transcript" to the exact verbatim words spoken (or "[inaudible]" if silent or unclear).',
+            f'Directly answer that exact question in "title", "tip", "actionCue", "category", and "contextScope" (Spoiler Policy: {spoiler}, Style: {style}).',
+        )
+        if part
+    )
+    voice_parts = (
+        [audio_part, image_part, {"text": voice_prompt}]
+        if image_part
+        else [audio_part, {"text": voice_prompt}]
+    )
+    raw = await asyncio.to_thread(
+        gemini.call_model_sync,
+        voice_parts,
+        sys_instr,
+        True,
+        GeminiClient.DEFAULT_MODELS,
+        VOICE_RESPONSE_SCHEMA,
+        9.5,
+    )
+    cleaned_mm = extract_transcript_from_voice_json(raw)
+    if not cleaned_mm or "[inaudible]" in cleaned_mm.lower() or len(cleaned_mm) < 2:
+        return (None, "", False)
+
+    tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
+    if can_retry_screen and tip_data.get("needsScreen"):
+        return (tip_data, cleaned_mm, True)
+    history.record(resolved_title, cleaned_mm, tip_data["tip"], tip_data["contextScope"])
+    return (tip_data, cleaned_mm, False)

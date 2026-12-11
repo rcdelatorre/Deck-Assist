@@ -1,8 +1,8 @@
 {
   "name": "deck-assist",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Gemini real-time gaming assistant plugin for Decky Loader",
-  "author": "Deck Assist Contributors",
+  "author": "rcdelatorre",
   "license": "Apache-2.0",
   "packageManager": "pnpm@9.15.0",
   "engines": {
@@ -12,7 +12,8 @@
   "main": "dist/index.js",
   "scripts": {
     "build": "rollup -c",
-    "watch": "rollup -c -w"
+    "watch": "rollup -c -w",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@decky/api": "^1.1.3",

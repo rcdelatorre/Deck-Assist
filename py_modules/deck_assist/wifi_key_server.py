@@ -49,8 +49,25 @@ class WifiKeyReceiver:
         self._expires_at = 0.0
         self._last_result = ""
         self._failed_pin_attempts = 0
+        self._stop_task = None
+
+    def _schedule_stop(self) -> None:
+        if self._stop_task is not None and not self._stop_task.done():
+            return
+        self._stop_task = asyncio.create_task(self.stop())
 
     async def stop(self) -> None:
+        cur_task = asyncio.current_task()
+        if self._stop_task is not None and self._stop_task is not cur_task and not self._stop_task.done():
+            self._stop_task.cancel()
+            try:
+                await self._stop_task
+            except BaseException:
+                pass
+        if self._stop_task is cur_task:
+            self._stop_task = None
+        else:
+            self._stop_task = None
         srv = self._server
         self._server = None
         self._pin = ""
@@ -73,7 +90,7 @@ class WifiKeyReceiver:
         self._last_result = ""
         pin = f"{secrets.randbelow(900000) + 100000}"
         try:
-            srv = await asyncio.start_server(self._handle_http, "0.0.0.0", 0)
+            srv = await asyncio.start_server(self._handle_http, "0.0.0.0", 0, limit=16384)
         except Exception as exc:
             return {"ok": False, "error": f"Unable to open local Wi-Fi port: {exc}"}
         port = srv.sockets[0].getsockname()[1]
@@ -125,7 +142,7 @@ class WifiKeyReceiver:
         self._failed_pin_attempts += 1
         if self._failed_pin_attempts >= MAX_FAILED_PIN_ATTEMPTS:
             self._last_result = "Wi-Fi key receiver stopped after too many invalid PIN attempts."
-            asyncio.create_task(self.stop())
+            self._schedule_stop()
             return True
         return False
 
@@ -247,7 +264,7 @@ document.getElementById('f').addEventListener('submit', async (e) => {{
                 if res.get("ok"):
                     self._last_result = f"Gemini key saved via Wi-Fi ({res.get('key_masked', 'Active')})."
                     await self._send_response(writer, 200, "OK", "application/json", json.dumps(res))
-                    asyncio.create_task(self.stop())
+                    self._schedule_stop()
                 else:
                     await self._send_response(writer, 400, "Bad Request", "application/json", json.dumps(res))
                 return

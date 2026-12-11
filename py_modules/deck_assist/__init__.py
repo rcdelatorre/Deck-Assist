@@ -2,9 +2,17 @@
 
 __all__ = [
     "audio_dsp",
+    "config_loader",
     "gemini_client",
+    "http_pool",
+    "live_ws",
+    "native_capture",
+    "prompting",
+    "qa_pipeline",
     "qr_encoder",
     "screen_vision",
+    "settings_store",
     "steam_context",
+    "voice_session",
     "wifi_key_server",
 ]

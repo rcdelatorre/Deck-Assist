@@ -10,7 +10,7 @@
     "strict": true,
     "skipLibCheck": true,
     "sourceMap": true,
-    "noImplicitAny": false
+    "noImplicitAny": true
   },
   "include": [
     "src"

@@ -1,8 +1,8 @@
 import { callable } from "@decky/api";
-import type { ActiveGameInfo, TipData, VoiceStatePayload } from "./types";
+import type { ActiveGameInfo, PluginSettingsData, TipData, VoiceStatePayload } from "./types";
 
-export const getSettings = callable<[], Record<string, any>>("get_settings");
-export const saveSettings = callable<[Record<string, any>], { ok: boolean }>("save_settings");
+export const getSettings = callable<[], PluginSettingsData>("get_settings");
+export const saveSettings = callable<[PluginSettingsData], { ok: boolean }>("save_settings");
 
 export const saveAndVerifyApiKey = callable<
   [string],
