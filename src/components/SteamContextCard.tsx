@@ -4,7 +4,7 @@ import type { ActiveGameInfo } from "../types";
 
 export interface SteamContextCardProps {
   activeGame: ActiveGameInfo;
-  steamContextRef: React.RefObject<HTMLDivElement | null>;
+  steamContextRef: React.Ref<HTMLDivElement>;
   onFocusAndScroll: () => void;
 }
 

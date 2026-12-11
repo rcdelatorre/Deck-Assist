@@ -11,7 +11,7 @@ export interface ApiKeySectionProps {
   keyBusy: boolean;
   keyMessage: string | null;
   wifiInfo: WifiInfo | null;
-  wifiCardRef: React.RefObject<HTMLDivElement | null>;
+  wifiCardRef: React.Ref<HTMLDivElement>;
   onToggleEditing: () => void;
   onApiKeyInputChange: (value: string) => void;
   onSaveApiKey: () => void;

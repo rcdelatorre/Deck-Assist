@@ -4,7 +4,7 @@ import type { ActiveGameInfo, TipData, VoiceState } from "../types";
 import { GeminiStarSvg } from "./Icons";
 
 export interface ResponseCardProps {
-  responseBoxRef: React.RefObject<HTMLDivElement | null>;
+  responseBoxRef: React.Ref<HTMLDivElement>;
   voiceState: VoiceState;
   voiceBackend: string;
   hasApiKey: boolean;
