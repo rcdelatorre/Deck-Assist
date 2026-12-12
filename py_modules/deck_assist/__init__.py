@@ -11,6 +11,7 @@ __all__ = [
     "qa_pipeline",
     "qr_encoder",
     "screen_vision",
+    "search_grounding",
     "settings_store",
     "steam_context",
     "voice_session",

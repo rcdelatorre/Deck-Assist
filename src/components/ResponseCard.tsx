@@ -60,9 +60,9 @@ export function ResponseCard({
     responseTip && voiceState === "idle"
       ? responseTip.contextScope === "general"
         ? activeGame.is_game
-          ? `General answer · Active game: ${responseTip.gameTitle || activeGame.title}${responseTip.usedVision ? " · Vision" : ""}`
-          : `General answer · SteamOS Home${responseTip.usedVision ? " · Vision" : ""}`
-        : `Context: ${responseTip.gameTitle || activeGame.title}${responseTip.usedVision ? " · Vision" : ""}`
+          ? `General answer · Active game: ${responseTip.gameTitle || activeGame.title}${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
+          : `General answer · SteamOS Home${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
+        : `Context: ${responseTip.gameTitle || activeGame.title}${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
       : activeGame.is_game
       ? `Game context: ${activeGame.title}${
           typeof activeGame.playtimeHours === "number" ? ` · ${activeGame.playtimeHours.toFixed(1)}h` : ""
@@ -313,6 +313,28 @@ export function ResponseCard({
             )}
 
             <div style={{ fontSize: 12.5, lineHeight: 1.52, color: "#F1F5F9" }}>{responseTip.tip}</div>
+
+            {Array.isArray(responseTip.searchSources) && responseTip.searchSources.length > 0 && (
+              <div style={{ fontSize: 10, lineHeight: 1.4, color: "#94A3B8" }}>
+                Sources: {responseTip.searchSources.join(" · ")}
+              </div>
+            )}
+
+            {responseTip.searchNote && (
+              <div
+                style={{
+                  fontSize: 10,
+                  lineHeight: 1.4,
+                  color: "#FCD34D",
+                  background: "rgba(120, 53, 15, 0.25)",
+                  border: "1px solid rgba(251, 191, 36, 0.25)",
+                  borderRadius: 6,
+                  padding: "5px 8px",
+                }}
+              >
+                {responseTip.searchNote}
+              </div>
+            )}
 
             {responseTip.actionCue && (
               <div

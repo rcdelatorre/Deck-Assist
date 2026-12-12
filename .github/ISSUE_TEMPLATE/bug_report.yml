@@ -18,7 +18,7 @@ body:
     id: plugin_version
     attributes:
       label: Deck Assist Version
-      placeholder: "e.g., v1.0.3"
+      placeholder: "e.g., v1.0.4"
     validations:
       required: true
   - type: textarea
@@ -43,5 +43,6 @@ body:
       label: Which features were active?
       options:
         - label: Screen Vision Context was ON
+        - label: Smart Web Search was ON
         - label: Issue occurred during Wi-Fi Key Setup (QR)
         - label: Issue occurred while scrolling with D-Pad / Joystick

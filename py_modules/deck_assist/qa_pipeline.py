@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 import secrets
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from .audio_dsp import (
     apply_mic_sensitivity_gain,
@@ -16,7 +16,10 @@ from .audio_dsp import (
 from .config_loader import GEMINI_CONFIG
 from .gemini_client import (
     GeminiClient,
+    TIP_RESPONSE_SCHEMA,
+    TIP_RESPONSE_WITH_SEARCH_SCHEMA,
     VOICE_RESPONSE_SCHEMA,
+    VOICE_RESPONSE_WITH_SEARCH_SCHEMA,
     build_system_instruction,
     format_gemini_error,
     is_auth_error,
@@ -24,7 +27,12 @@ from .gemini_client import (
     is_transient_error,
     normalize_profile_fields,
     normalize_tip,
-    strip_json_fences,
+)
+from .search_grounding import (
+    extract_json_object,
+    get_search_fallback_note,
+    is_search_stub_tip,
+    should_use_web_search,
 )
 from .settings_store import ConversationHistory
 
@@ -122,13 +130,43 @@ async def transcribe_audio_clip(
 
 
 def extract_transcript_from_voice_json(raw: str) -> str:
-    try:
-        parsed = json.loads(strip_json_fences(raw))
-        if isinstance(parsed, dict):
-            return str(parsed.get("transcript") or "").strip().strip('"').strip("'")
-    except (json.JSONDecodeError, TypeError, ValueError):
-        pass
+    parsed = extract_json_object(raw)
+    if isinstance(parsed, dict):
+        return str(parsed.get("transcript") or "").strip().strip('"').strip("'")
     return ""
+
+
+async def _call_model_turn(
+    gemini: Any,
+    parts: list,
+    sys_instr: str,
+    json_mode: bool,
+    schema: Optional[Dict[str, Any]],
+    total_budget_sec: Optional[float],
+    use_search: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    with_meta = getattr(gemini, "call_model_with_meta_sync", None)
+    if callable(with_meta):
+        return await asyncio.to_thread(
+            with_meta,
+            parts,
+            sys_instr,
+            json_mode,
+            GeminiClient.DEFAULT_MODELS,
+            schema,
+            total_budget_sec,
+            use_search,
+        )
+    raw = await asyncio.to_thread(
+        gemini.call_model_sync,
+        parts,
+        sys_instr,
+        json_mode,
+        GeminiClient.DEFAULT_MODELS,
+        schema,
+        total_budget_sec,
+    )
+    return (raw, {})
 
 
 async def run_text_qa_turn(
@@ -145,8 +183,11 @@ async def run_text_qa_turn(
     schema: Optional[Dict[str, Any]] = None,
     total_budget_sec: Optional[float] = None,
     question_prefix: str = "Spoken player question",
+    allow_search_retry: bool = True,
+    force_search: bool = False,
+    on_status: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Dict[str, Any], bool]:
-    """Execute text-based Q&A against Gemini with optional vision frame and screen-retry check."""
+    """Execute text-based Q&A against Gemini with vision gating and two-stage Search grounding."""
     resolved_title = ctx["title"]
     is_game = bool(ctx["is_game"])
     profile = settings_data.get("account_profile", {})
@@ -156,21 +197,19 @@ async def run_text_qa_turn(
 
     has_vision = bool(shot_b64 and vision_enabled)
     can_retry_screen = bool(vision_enabled and allow_screen_retry and not has_vision)
+    search_enabled = bool(settings_data.get("search_grounding_enabled", True))
+    stage_a_search = bool(
+        search_enabled
+        and (force_search or should_use_web_search(question_text, is_game=is_game, search_enabled=True))
+    )
+    can_retry_search = bool(search_enabled and allow_search_retry and not stage_a_search)
+
     image_part = (
         {"inlineData": {"mimeType": shot_mime or "image/jpeg", "data": shot_b64}}
         if has_vision
         else None
     )
 
-    sys_instr = build_system_instruction(
-        settings_data,
-        resolved_title,
-        scene_context,
-        is_game=is_game,
-        game_ctx=ctx,
-        has_vision=has_vision,
-        allow_screen_retry=can_retry_screen,
-    )
     history_block = history.format_block()
     text_prompt = "\n\n".join(
         part
@@ -182,16 +221,72 @@ async def run_text_qa_turn(
         if part
     )
     parts: list = [image_part, {"text": text_prompt}] if image_part else [{"text": text_prompt}]
-    raw = await asyncio.to_thread(
-        gemini.call_model_sync,
-        parts,
-        sys_instr,
-        True,
-        GeminiClient.DEFAULT_MODELS,
-        schema,
-        total_budget_sec,
-    )
-    tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
+
+    async def _run_pass(use_search_pass: bool, allow_retry_flag: bool) -> Dict[str, Any]:
+        if use_search_pass and on_status is not None:
+            on_status("Searching the web for up-to-date info...")
+        sys_instr = build_system_instruction(
+            settings_data,
+            resolved_title,
+            scene_context,
+            is_game=is_game,
+            game_ctx=ctx,
+            has_vision=has_vision,
+            allow_screen_retry=can_retry_screen and not use_search_pass,
+            allow_search_retry=allow_retry_flag,
+            use_search=use_search_pass,
+        )
+        if use_search_pass:
+            active_schema = None
+        elif allow_retry_flag and (schema is None or schema is TIP_RESPONSE_SCHEMA):
+            active_schema = TIP_RESPONSE_WITH_SEARCH_SCHEMA
+        else:
+            active_schema = schema or TIP_RESPONSE_SCHEMA
+        raw_out, meta = await _call_model_turn(
+            gemini,
+            parts,
+            sys_instr,
+            not use_search_pass,
+            active_schema,
+            total_budget_sec,
+            use_search=use_search_pass,
+        )
+        chunks = meta.get("grounding_chunks") if isinstance(meta, dict) else None
+        return normalize_tip(
+            raw_out,
+            resolved_title,
+            is_game=is_game,
+            used_vision=has_vision,
+            used_search=use_search_pass,
+            grounding_chunks=chunks,
+        )
+
+    if stage_a_search:
+        try:
+            tip_data = await _run_pass(use_search_pass=True, allow_retry_flag=False)
+        except Exception as exc:
+            fallback_note = get_search_fallback_note(str(exc))
+            if not fallback_note:
+                raise
+            tip_data = await _run_pass(use_search_pass=False, allow_retry_flag=False)
+            tip_data["searchNote"] = fallback_note
+    else:
+        tip_data = await _run_pass(use_search_pass=False, allow_retry_flag=can_retry_search)
+        if can_retry_screen and tip_data.get("needsScreen"):
+            return (tip_data, True)
+        if can_retry_search and tip_data.get("needsWebSearch"):
+            try:
+                tip_data = await _run_pass(use_search_pass=True, allow_retry_flag=False)
+            except Exception as exc:
+                fallback_note = get_search_fallback_note(str(exc))
+                if not fallback_note:
+                    raise
+                if is_search_stub_tip(str(tip_data.get("tip") or "")):
+                    tip_data = await _run_pass(use_search_pass=False, allow_retry_flag=False)
+                else:
+                    tip_data["needsWebSearch"] = False
+                tip_data["searchNote"] = fallback_note
+
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, True)
     history.record(resolved_title, question_text, tip_data["tip"], tip_data["contextScope"])
@@ -210,6 +305,7 @@ async def run_multimodal_voice_qa_turn(
     shot_mime: str = "",
     vision_enabled: bool = True,
     allow_screen_retry: bool = False,
+    allow_search_retry: bool = True,
 ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
     """Transcribe and answer directly from audio in one multimodal Gemini call."""
     resolved_title = ctx["title"]
@@ -221,6 +317,8 @@ async def run_multimodal_voice_qa_turn(
 
     has_vision = bool(shot_b64 and vision_enabled)
     can_retry_screen = bool(vision_enabled and allow_screen_retry and not has_vision)
+    search_enabled = bool(settings_data.get("search_grounding_enabled", True))
+    can_retry_search = bool(search_enabled and allow_search_retry)
     image_part = (
         {"inlineData": {"mimeType": shot_mime or "image/jpeg", "data": shot_b64}}
         if has_vision
@@ -236,6 +334,8 @@ async def run_multimodal_voice_qa_turn(
         game_ctx=ctx,
         has_vision=has_vision,
         allow_screen_retry=can_retry_screen,
+        allow_search_retry=can_retry_search,
+        use_search=False,
     )
     history_block = history.format_block()
     voice_prompt = "\n".join(
@@ -253,14 +353,15 @@ async def run_multimodal_voice_qa_turn(
         if image_part
         else [audio_part, {"text": voice_prompt}]
     )
-    raw = await asyncio.to_thread(
-        gemini.call_model_sync,
+    voice_schema = VOICE_RESPONSE_WITH_SEARCH_SCHEMA if can_retry_search else VOICE_RESPONSE_SCHEMA
+    raw, _meta = await _call_model_turn(
+        gemini,
         voice_parts,
         sys_instr,
         True,
-        GeminiClient.DEFAULT_MODELS,
-        VOICE_RESPONSE_SCHEMA,
+        voice_schema,
         9.5,
+        use_search=False,
     )
     cleaned_mm = extract_transcript_from_voice_json(raw)
     if not cleaned_mm or "[inaudible]" in cleaned_mm.lower() or len(cleaned_mm) < 2:
@@ -269,5 +370,6 @@ async def run_multimodal_voice_qa_turn(
     tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, cleaned_mm, True)
-    history.record(resolved_title, cleaned_mm, tip_data["tip"], tip_data["contextScope"])
+    if not (can_retry_search and tip_data.get("needsWebSearch")):
+        history.record(resolved_title, cleaned_mm, tip_data["tip"], tip_data["contextScope"])
     return (tip_data, cleaned_mm, False)

@@ -78,6 +78,7 @@ export function PreferencesSection({
                     initialStyle={activeStyleValue}
                     initialSpoiler={activeSpoilerValue}
                     initialVision={Boolean(settings.screen_vision_enabled ?? true)}
+                    initialSearch={Boolean(settings.search_grounding_enabled ?? true)}
                     onSelectStyle={(style) =>
                       onUpdateSettings(
                         { account_profile: { assistant_style: style as AssistantStyle }, last_focused_id: "prefs-info" },
@@ -92,6 +93,9 @@ export function PreferencesSection({
                     }
                     onToggleVision={(enabled) =>
                       onUpdateSettings({ screen_vision_enabled: enabled, last_focused_id: "prefs-info" }, true)
+                    }
+                    onToggleSearch={(enabled) =>
+                      onUpdateSettings({ search_grounding_enabled: enabled, last_focused_id: "prefs-info" }, true)
                     }
                   />
                 );
@@ -199,6 +203,24 @@ export function PreferencesSection({
                 true
               );
               onScheduleFocusRestore("screen-vision");
+            }}
+          />
+        </div>
+      </PanelSectionRow>
+
+      <PanelSectionRow>
+        <div data-assist-focus="web-search" style={{ width: "100%" }}>
+          <ToggleField
+            label="Smart Web Search"
+            description="Auto-ground: searches the web only when your question needs live or recent info"
+            checked={Boolean(settings.search_grounding_enabled ?? true)}
+            onChange={(val: boolean) => {
+              onRecordFocus("web-search");
+              onUpdateSettings(
+                { search_grounding_enabled: Boolean(val), last_focused_id: "web-search" },
+                true
+              );
+              onScheduleFocusRestore("web-search");
             }}
           />
         </div>

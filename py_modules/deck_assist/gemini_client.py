@@ -11,7 +11,9 @@ from .http_pool import PooledHttpsTransport, build_ssl_context
 from .live_ws import ws_pack_frame, ws_read_message
 from .prompting import (
     TIP_RESPONSE_SCHEMA,
+    TIP_RESPONSE_WITH_SEARCH_SCHEMA,
     VOICE_RESPONSE_SCHEMA,
+    VOICE_RESPONSE_WITH_SEARCH_SCHEMA,
     build_system_instruction,
     format_gemini_error,
     is_auth_error,
@@ -22,6 +24,7 @@ from .prompting import (
     pick_preferred_error,
     strip_json_fences,
 )
+from .search_grounding import is_search_tool_rejection
 
 _MODELS_CFG = GEMINI_CONFIG["models"]
 _TIMEOUTS_CFG = GEMINI_CONFIG["timeouts"]
@@ -116,7 +119,7 @@ class GeminiClient:
     def _https_post_json(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
         return self._transport.post_json(*args, **kwargs)
 
-    def call_single_model_once(
+    def call_single_model_once_with_meta(
         self,
         model: str,
         parts: List[Dict[str, Any]],
@@ -127,7 +130,8 @@ class GeminiClient:
         stream_cap_sec: Optional[float] = None,
         use_sse: Optional[bool] = None,
         abort_event: Optional[threading.Event] = None,
-    ) -> str:
+        use_search: bool = False,
+    ) -> Tuple[str, Dict[str, Any]]:
         api_key = self._get_api_key()
         if not api_key:
             raise RuntimeError("Gemini API key missing. Open Decky Menu (•••) -> Deck Assist to add your API key.")
@@ -140,8 +144,11 @@ class GeminiClient:
         payload: Dict[str, Any] = {"contents": [{"role": "user", "parts": parts}]}
         if system_instruction:
             payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+        if use_search:
+            payload["tools"] = [{"google_search": {}}]
         gen_cfg: Dict[str, Any] = {}
-        if json_mode:
+        # Gemini rejects responseMimeType/responseSchema when search tools are enabled.
+        if json_mode and not use_search:
             gen_cfg["responseMimeType"] = "application/json"
             gen_cfg["responseSchema"] = response_schema or TIP_RESPONSE_SCHEMA
         if model == "gemini-4-hydrogen":
@@ -156,7 +163,7 @@ class GeminiClient:
             else (max(float(timeout_sec) * 1.7, 16.0) if should_stream else max(float(timeout_sec), 2.5))
         )
         try:
-            return self._transport.post_request(
+            return self._transport.post_request_with_meta(
                 path,
                 api_key,
                 payload,
@@ -168,6 +175,33 @@ class GeminiClient:
         except Exception as exc:
             raise RuntimeError(f"[{model}] {exc}") from exc
 
+    def call_single_model_once(
+        self,
+        model: str,
+        parts: List[Dict[str, Any]],
+        system_instruction: str = "",
+        json_mode: bool = False,
+        response_schema: Optional[Dict[str, Any]] = None,
+        timeout_sec: float = 9.5,
+        stream_cap_sec: Optional[float] = None,
+        use_sse: Optional[bool] = None,
+        abort_event: Optional[threading.Event] = None,
+        use_search: bool = False,
+    ) -> str:
+        text_out, _meta = self.call_single_model_once_with_meta(
+            model,
+            parts,
+            system_instruction=system_instruction,
+            json_mode=json_mode,
+            response_schema=response_schema,
+            timeout_sec=timeout_sec,
+            stream_cap_sec=stream_cap_sec,
+            use_sse=use_sse,
+            abort_event=abort_event,
+            use_search=use_search,
+        )
+        return text_out
+
     def _race_models_staggered(
         self,
         ordered: List[str],
@@ -178,12 +212,13 @@ class GeminiClient:
         timeout_sec: float,
         stagger_sec: float,
         stream_cap_sec: Optional[float] = None,
-    ) -> str:
+        use_search: bool = False,
+    ) -> Tuple[str, Dict[str, Any]]:
         abort_event = threading.Event()
         if len(ordered) <= 1:
             model = ordered[0]
             try:
-                out = self.call_single_model_once(
+                out = self.call_single_model_once_with_meta(
                     model,
                     parts,
                     system_instruction,
@@ -192,6 +227,7 @@ class GeminiClient:
                     timeout_sec=timeout_sec,
                     stream_cap_sec=stream_cap_sec,
                     abort_event=abort_event,
+                    use_search=use_search,
                 )
                 self.clear_model_cooldown(model)
                 return out
@@ -204,7 +240,7 @@ class GeminiClient:
         first_model = ordered[0]
         futures[
             self._executor.submit(
-                self.call_single_model_once,
+                self.call_single_model_once_with_meta,
                 first_model,
                 parts,
                 system_instruction,
@@ -214,6 +250,7 @@ class GeminiClient:
                 stream_cap_sec,
                 None,
                 abort_event,
+                use_search,
             )
         ] = first_model
 
@@ -221,7 +258,7 @@ class GeminiClient:
             for m in ordered[1:]:
                 futures[
                     self._executor.submit(
-                        self.call_single_model_once,
+                        self.call_single_model_once_with_meta,
                         m,
                         parts,
                         system_instruction,
@@ -231,6 +268,7 @@ class GeminiClient:
                         stream_cap_sec,
                         None,
                         abort_event,
+                        use_search,
                     )
                 ] = m
         else:
@@ -247,7 +285,8 @@ class GeminiClient:
                     if is_auth_error(msg):
                         abort_event.set()
                         raise RuntimeError(format_gemini_error(msg))
-                    self.mark_model_cooldown(first_model, msg)
+                    if not (use_search and (is_quota_error(msg) or is_search_tool_rejection(msg))):
+                        self.mark_model_cooldown(first_model, msg)
                     errors.append(exc)
                     if self._logger is not None:
                         self._logger.warning(f"Model {first_model} failed ({msg}), switching immediately to fallback")
@@ -255,7 +294,7 @@ class GeminiClient:
             for m in ordered[1:]:
                 futures[
                     self._executor.submit(
-                        self.call_single_model_once,
+                        self.call_single_model_once_with_meta,
                         m,
                         parts,
                         system_instruction,
@@ -265,6 +304,7 @@ class GeminiClient:
                         stream_cap_sec,
                         None,
                         abort_event,
+                        use_search,
                     )
                 ] = m
 
@@ -283,14 +323,15 @@ class GeminiClient:
                 if is_auth_error(msg):
                     abort_event.set()
                     raise RuntimeError(format_gemini_error(msg))
-                self.mark_model_cooldown(model, msg)
+                if not (use_search and (is_quota_error(msg) or is_search_tool_rejection(msg))):
+                    self.mark_model_cooldown(model, msg)
                 errors.append(exc)
                 if self._logger is not None:
                     self._logger.warning(f"Model {model} failed ({msg})")
         abort_event.set()
         raise pick_preferred_error(errors)
 
-    def call_model_sync(
+    def call_model_with_meta_sync(
         self,
         parts: List[Dict[str, Any]],
         system_instruction: str = "",
@@ -298,7 +339,8 @@ class GeminiClient:
         models: Tuple[str, ...] = DEFAULT_MODELS,
         response_schema: Optional[Dict[str, Any]] = None,
         timeout_sec: float = 9.5,
-    ) -> str:
+        use_search: bool = False,
+    ) -> Tuple[str, Dict[str, Any]]:
         last_err: Optional[Exception] = None
         active_schema = response_schema or TIP_RESPONSE_SCHEMA
         started_at = time.monotonic()
@@ -349,25 +391,53 @@ class GeminiClient:
                     eff_first_byte,
                     eff_stagger,
                     stream_cap_sec=eff_stream_cap,
+                    use_search=use_search,
                 )
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
                 if is_auth_error(msg):
                     raise RuntimeError(format_gemini_error(msg))
+                if use_search and (is_quota_error(msg) or is_search_tool_rejection(msg)):
+                    break
                 saw_transient = is_transient_error(msg)
                 now_mono = time.monotonic()
                 saw_all_quota = all(
                     self._model_quota_until.get(m, 0.0) > now_mono for m in models
                 )
 
+        if use_search and last_err is not None and (is_quota_error(str(last_err)) or is_search_tool_rejection(str(last_err))):
+            raise last_err
         raise RuntimeError(format_gemini_error(str(last_err or "All Gemini models failed")))
+
+    def call_model_sync(
+        self,
+        parts: List[Dict[str, Any]],
+        system_instruction: str = "",
+        json_mode: bool = False,
+        models: Tuple[str, ...] = DEFAULT_MODELS,
+        response_schema: Optional[Dict[str, Any]] = None,
+        timeout_sec: float = 9.5,
+        use_search: bool = False,
+    ) -> str:
+        text_out, _meta = self.call_model_with_meta_sync(
+            parts,
+            system_instruction=system_instruction,
+            json_mode=json_mode,
+            models=models,
+            response_schema=response_schema,
+            timeout_sec=timeout_sec,
+            use_search=use_search,
+        )
+        return text_out
 
 
 __all__ = [
     "GeminiClient",
     "TIP_RESPONSE_SCHEMA",
+    "TIP_RESPONSE_WITH_SEARCH_SCHEMA",
     "VOICE_RESPONSE_SCHEMA",
+    "VOICE_RESPONSE_WITH_SEARCH_SCHEMA",
     "build_ssl_context",
     "build_system_instruction",
     "format_gemini_error",

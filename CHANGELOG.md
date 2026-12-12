@@ -11,6 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.4] - 2026-12-12
+
+### Added
+- **Smart Web Search (Two-Stage Google Search Grounding)**:
+  - Added **Smart Web Search** preference toggle and interactive `? Guide` card explaining when web search runs vs. instant offline answers.
+  - Added Stage-A deterministic freshness/live-service gating (excluding local hardware telemetry and Screen Vision queries unless paired with explicit live/patch terms) plus minimal-overhead Stage-B model escalation, balanced JSON extraction when `google_search` replaces `responseSchema`, and compact `· Web` + `Sources:` response attribution.
+
+### Changed
+- **Graceful Search Quota Fallback & Cooldown Isolation**:
+  - When Google Search Grounding hits a quota limit (`HTTP 429 RESOURCE_EXHAUSTED`) or an unsupported tool response, Deck Assist skips extra Search retries, prevents standard ungrounded models from entering quota cooldown, and falls back seamlessly to an ungrounded response with a clear inline notice (`searchNote`).
+
+---
+
 ## [1.0.3] - 2026-12-11
 
 ### Changed

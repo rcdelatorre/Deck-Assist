@@ -35,11 +35,11 @@ export const resetNativeVoiceCapture = callable<
 >("reset_native_voice_capture");
 export const stopAndTranscribeNative = callable<
   [boolean?],
-  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_audio_fallback?: boolean; error?: string; can_retry_last?: boolean }
+  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_web_search?: boolean; needs_audio_fallback?: boolean; error?: string; can_retry_last?: boolean }
 >("stop_and_transcribe_native");
 export const prepareWebVoiceAssist = callable<
   [string, string, string, boolean?],
-  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_audio_fallback?: boolean; error?: string; can_retry_last?: boolean }
+  { ok?: boolean; transcript?: string; needs_vision?: boolean; needs_web_search?: boolean; needs_audio_fallback?: boolean; error?: string; can_retry_last?: boolean }
 >("prepare_web_voice_assist");
 export const completeVoiceAssist = callable<
   [string, string, string, string, boolean?, boolean?],

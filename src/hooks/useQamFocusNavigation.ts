@@ -57,7 +57,7 @@ export function useQamFocusNavigation({
         return responseBoxRef.current;
       }
       if (focusId === "key-wifi") return wifiCardRef.current;
-      if (focusId === "screen-vision") return steamContextRef.current;
+      if (focusId === "screen-vision" || focusId === "web-search") return steamContextRef.current;
       return null;
     },
     [responseBoxRef, wifiCardRef, steamContextRef]

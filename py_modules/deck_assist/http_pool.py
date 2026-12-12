@@ -280,11 +280,18 @@ class PooledHttpsTransport:
             state["block_reason"] = str(pf.get("blockReason"))
         if obj.get("candidates"):
             state["saw_candidate"] = True
+            cand0 = obj["candidates"][0] if isinstance(obj["candidates"][0], dict) else {}
+            gm = cand0.get("groundingMetadata")
+            if isinstance(gm, dict):
+                chunks = gm.get("groundingChunks")
+                if isinstance(chunks, list) and chunks:
+                    bucket = state.setdefault("grounding_chunks", [])
+                    bucket.extend(chunks)
             delta = cls.extract_candidate_text(obj)
             if delta:
                 text_parts.append(delta)
 
-    def post_request(
+    def post_request_with_meta(
         self,
         path: str,
         api_key: str,
@@ -293,7 +300,7 @@ class PooledHttpsTransport:
         stream_cap_sec: float = 16.5,
         expect_sse: bool = True,
         abort_event: Optional[threading.Event] = None,
-    ) -> str:
+    ) -> Tuple[str, Dict[str, Any]]:
         body_bytes = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -338,7 +345,12 @@ class PooledHttpsTransport:
                     raw_buf = bytearray()
                     event_lines: List[str] = []
                     text_parts: List[str] = []
-                    sse_state: Dict[str, Any] = {"saw_event": False, "saw_candidate": False, "block_reason": ""}
+                    sse_state: Dict[str, Any] = {
+                        "saw_event": False,
+                        "saw_candidate": False,
+                        "block_reason": "",
+                        "grounding_chunks": [],
+                    }
                     while True:
                         if abort_event is not None and abort_event.is_set():
                             self._close_conn_quiet(conn)
@@ -385,7 +397,7 @@ class PooledHttpsTransport:
                     text_out = "".join(text_parts).strip()
                     if not text_out:
                         raise RuntimeError("Gemini returned empty response")
-                    return text_out
+                    return (text_out, {"grounding_chunks": sse_state.get("grounding_chunks", [])})
 
                 raw = resp.read()
                 saw_any_response_bytes = bool(raw)
@@ -397,7 +409,10 @@ class PooledHttpsTransport:
                 text_out = self.extract_candidate_text(body).strip()
                 if not text_out:
                     raise RuntimeError("Gemini returned empty response")
-                return text_out
+                cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+                gm = cand0.get("groundingMetadata") if isinstance(cand0, dict) else {}
+                chunks = gm.get("groundingChunks", []) if isinstance(gm, dict) else []
+                return (text_out, {"grounding_chunks": chunks if isinstance(chunks, list) else []})
             except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
                 self._close_conn_quiet(conn)
                 is_immediate_drop = isinstance(
@@ -408,6 +423,27 @@ class PooledHttpsTransport:
                         continue
                 raise
         raise RuntimeError("HTTPS keep-alive request failed")
+
+    def post_request(
+        self,
+        path: str,
+        api_key: str,
+        payload: Dict[str, Any],
+        first_byte_timeout_sec: float = 9.5,
+        stream_cap_sec: float = 16.5,
+        expect_sse: bool = True,
+        abort_event: Optional[threading.Event] = None,
+    ) -> str:
+        text_out, _meta = self.post_request_with_meta(
+            path,
+            api_key,
+            payload,
+            first_byte_timeout_sec=first_byte_timeout_sec,
+            stream_cap_sec=stream_cap_sec,
+            expect_sse=expect_sse,
+            abort_event=abort_event,
+        )
+        return text_out
 
     def post_json(self, path: str, api_key: str, payload: Dict[str, Any], timeout_sec: float = 10.0) -> Dict[str, Any]:
         body_bytes = json.dumps(payload).encode("utf-8")

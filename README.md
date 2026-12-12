@@ -40,6 +40,7 @@ It automatically understands **what game you are playing**, reads **SteamOS hard
 
 - **Hands-Free Voice Q&A Inside `•••` Menu**: Tap **Ask Gemini by Voice**, speak naturally, see live transcribed words in real time, and tap **Stop & Send**.
 - **Smart Screen Vision (Auto-Peek)**: When you ask *"What is this icon?"* or *"How do I beat this boss?"*, Deck Assist detects that visual context is needed, briefly tucks away the Quick Access Menu so it doesn't cover your game or blur your Steam Library, captures one clean frame, and reopens automatically. General questions skip the peek completely.
+- **Smart Web Search (Google Search Grounding)**: Automatically grounds answers with live Google Search **only** when a question needs recent patches, live events, server status, release dates, ProtonDB updates, or real-time facts—keeping normal gameplay questions fast with zero extra search quota usage.
 - **Game & Hardware Context Awareness**: Detects running Steam games, non-Steam shortcuts, Proton runtime, achievements, playtime, FPS cap, battery percentage, and APU temperature.
 - **Spoiler Guard**: Choose **Strict (No Spoilers)**, **Balanced**, or **Full Walkthrough** so you never get late-game story or boss spoilers unless you want them.
 - **Assistant Styles**: Switch between **Concise HUD** (ultra-short 3-second callouts), **Tactical** (dodge timings, counters, builds), and **Lore & Secrets**.
@@ -144,6 +145,7 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 | **Assistant Style** | **Concise HUD** / **Tactical** / **Lore & Secrets** | Controls answer length and focus—from 3-second HUD callouts to combat timings or deep world lore. Default: `concise`. |
 | **Spoiler Guard** | **Strict** / **Balanced** / **Full Walkthrough** | Controls whether late-game boss names, story twists, and endings can be mentioned. Default: `full`. |
 | **Screen Vision Context** | **On** / **Off** (Default: `On`) | Allows smart on-demand screen peeks only when your question needs visual context (HUD icons, menus, puzzles, unnamed enemies). |
+| **Smart Web Search** | **On** / **Off** (Default: `On`) | Enables two-stage Google Search grounding only when your question strictly requires live or post-cutoff web info (recent patches, server status, release dates). Disable for zero extra prompt overhead. |
 
 ---
 
@@ -169,6 +171,7 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 <summary><strong>3. "Gemini servers are temporarily busy (HTTP 503)" or rate limit (HTTP 429)</strong></summary>
 
 - Deck Assist automatically retries and fails over between Gemini models (`gemini-4-hydrogen` and `gemini-3.1-flash-lite`). Wait 5–10 seconds and ask again if Google's servers are experiencing a brief traffic spike.
+- **Note on Smart Web Search & Free-Tier Keys**: Google Search Grounding has a separate Gemini API quota/tier allowance. If your API key hits a Search Grounding limit (`HTTP 429`), Deck Assist automatically falls back to an ungrounded answer with an inline notice so your question still gets answered immediately.
 
 </details>
 
@@ -201,40 +204,44 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
 
 ## Architecture
 
-- **Frontend (`src/`)**: Modular TypeScript + React UI (`"noImplicitAny": true`) using `@decky/api` & `@decky/ui` (`src/index.tsx`, `src/api.ts`, `src/types.ts`, `src/state/qamStore.ts`, `src/hooks/`, `src/components/`, `src/utils/`).
+- **Frontend (`src/`)**: Modular TypeScript + React UI (`"strict": true`, `"noImplicitAny": true`) using `@decky/api` & `@decky/ui`:
+  - `src/index.tsx`, `src/api.ts`, `src/types.ts`, `src/state/qamStore.ts` — QAM entry point, Decky RPC bindings, shared types, and navigation/voice state store.
+  - `src/hooks/useQamFocusNavigation.ts`, `src/hooks/useVoiceAssistantActions.ts`, `src/hooks/useWebAudioCapture.ts` — D-Pad focus restoration, voice turn lifecycle, and Web Audio capture fallback.
+  - `src/components/` (`VoiceControlSection.tsx`, `ResponseCard.tsx`, `ApiKeySection.tsx`, `PreferencesSection.tsx`, `PreferencesGuideModal.tsx`, `SteamContextCard.tsx`, `Icons.tsx`) — Modular QAM panels and controller-navigable guide modal.
+  - `src/utils/` (`audio.ts`, `qamScroll.ts`, `steamClient.ts`) — PCM/WAV encoding, smart QAM scroll clamping, and Steam client context extraction.
 - **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules driven by shared `gemini_config.json`:
   - `gemini_client.py`, `http_pool.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` header), RFC 6455 Live WebSocket client & hedged model failover.
-  - `voice_session.py` & `native_capture.py` — Typed `VoiceState` state machine, native subprocess PCM capture, Live streaming & Retry Voice.
+  - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, smart Google Search grounding detection, typed `VoiceState` state machine, and native subprocess PCM capture.
+  - `settings_store.py` — Atomic `0600` local settings persistence, key masking, and bounded conversation history.
   - `steam_context.py` — Steam library VDF/ACF, non-Steam `shortcuts.vdf`, `/proc` process detection, and `/sys` hardware telemetry.
   - `screen_vision.py` — 4-tier compositor capture (`kmsgrab`, PipeWire GStreamer, Wayland `grim`, X11), black-frame rejection, and visual-intent gating.
   - `audio_dsp.py` — PCM16 WAV framing, silence trimming, speech gate, gain scaling, and PipeWire/Pulse environment resolution.
   - `wifi_key_server.py` & `qr_encoder.py` — Ephemeral PIN-locked LAN key receiver and pure-Python ISO/IEC 18004 QR generator.
+- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_gemini_client.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
 
 ---
 
 ## For Developers: Building From Source & Decky Store Checklist
 
-### Local Build
+### Local Build & Tests
 
 ```bash
-# Requires Node.js >= 18 and pnpm v9
-pnpm install
+# Frontend (requires Node.js >= 18 and pnpm v9)
+pnpm install --frozen-lockfile
 pnpm run typecheck
 pnpm run build
+
+# Backend (Python 3.11+ standard library only)
+python -m py_compile main.py py_modules/deck_assist/*.py
+python -m unittest discover -s tests -v
 ```
 
-### Preparing for `SteamDeckHomebrew/decky-plugin-database`
+### `SteamDeckHomebrew/decky-plugin-database` Readiness
 
-1. **Commit `pnpm-lock.yaml` (pnpm v9)**: Run `pnpm install` locally with `pnpm@9` and commit the generated `pnpm-lock.yaml` so Decky Store CI can run `pnpm install --frozen-lockfile && pnpm run build`.
-2. **Commit `assets/store-banner.png`**: Ensure `assets/store-banner.png` (included in the exported GitHub repo archive) is committed on `main` so `publish.image` resolves cleanly:
-   ```json
-   "image": "https://raw.githubusercontent.com/rcdelatorre/Deck-Assist/main/assets/store-banner.png"
-   ```
-3. **Production Verification Already Configured**:
-   - `plugin.json` uses `"flags": []` (non-root execution, debug disabled), `"api_version": 1`, and `"author": "rcdelatorre"`.
-   - `LICENSE` is `Apache-2.0`.
-   - Backend uses pure Python 3.11 stdlib under `py_modules/deck_assist/` (no `requirements.txt` or compiled wheels).
-4. **Hardware Testing**: Verify voice capture, Auto-Peek screen vision, and QR Wi-Fi key setup on SteamOS **Stable** and **Beta** before opening the `decky-plugin-database` PR.
+- **Reproducible Build & Store Assets**: `pnpm-lock.yaml` (pnpm v9) and `assets/store-banner.png` (referenced by `plugin.json` `publish.image`) are committed on `main`.
+- **Licensing & Notices**: Distributed under Apache-2.0 (`LICENSE`) with dependency attributions in `THIRD_PARTY_NOTICES.md`.
+- **Production Manifest & Zero Python Deps**: `plugin.json` uses `"flags": []` (non-root execution, debug disabled), `"api_version": 1`, and `"author": "rcdelatorre"`, with pure Python 3.11 stdlib modules under `py_modules/deck_assist/`.
+- **Hardware Testing**: Verify voice capture, Auto-Peek screen vision, and QR Wi-Fi key setup on SteamOS **Stable** and **Beta** channels.
 
 ---
 

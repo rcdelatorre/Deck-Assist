@@ -103,6 +103,9 @@ export function useVoiceAssistantActions({
           qamStore.recordingMode = "none";
           qamStore.voiceState = "thinking";
           setVoiceState("thinking");
+          if (typeof vs.thinking_status === "string" && vs.thinking_status) {
+            setThinkingStatus(vs.thinking_status);
+          }
         } else {
           if (recordingModeRef.current === "native") recordingModeRef.current = "none";
           if (recordingModeRef.current === "none") {
@@ -273,6 +276,7 @@ export function useVoiceAssistantActions({
 
     const currentSens = Number(settingsRef.current?.mic_sensitivity ?? 75);
     const visionEnabled = Boolean(settingsRef.current?.screen_vision_enabled ?? true);
+    const searchEnabled = Boolean(settingsRef.current?.search_grounding_enabled ?? true);
     const cachedIsGame = Boolean(activeGameRef.current?.is_game);
 
     const gamePromise = refreshActiveGame();
@@ -280,6 +284,7 @@ export function useVoiceAssistantActions({
       ok?: boolean;
       transcript?: string;
       needs_vision?: boolean;
+      needs_web_search?: boolean;
       needs_audio_fallback?: boolean;
       error?: string;
       can_retry_last?: boolean;
@@ -338,6 +343,8 @@ export function useVoiceAssistantActions({
       await captureUnobstructedScreenViaPeek();
       didCaptureCleanVision = true;
       setThinkingStatus("Analyzing screen & question...");
+    } else if (searchEnabled && stage1.needs_web_search) {
+      setThinkingStatus("Searching the web for up-to-date info...");
     } else {
       setThinkingStatus("Fetching Gemini response...");
     }

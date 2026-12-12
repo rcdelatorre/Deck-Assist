@@ -9,9 +9,11 @@ export interface PreferencesGuideModalProps {
   initialStyle: string;
   initialSpoiler: string;
   initialVision: boolean;
+  initialSearch: boolean;
   onSelectStyle: (style: string) => void;
   onSelectSpoiler: (spoiler: string) => void;
   onToggleVision: (enabled: boolean) => void;
+  onToggleSearch: (enabled: boolean) => void;
 }
 
 export function PreferencesGuideModal({
@@ -19,13 +21,16 @@ export function PreferencesGuideModal({
   initialStyle,
   initialSpoiler,
   initialVision,
+  initialSearch,
   onSelectStyle,
   onSelectSpoiler,
   onToggleVision,
+  onToggleSearch,
 }: PreferencesGuideModalProps) {
   const [selectedStyle, setSelectedStyle] = useState(initialStyle);
   const [selectedSpoiler, setSelectedSpoiler] = useState(initialSpoiler);
   const [visionEnabled, setVisionEnabled] = useState(initialVision);
+  const [searchEnabled, setSearchEnabled] = useState(initialSearch);
   const [focusedKey, setFocusedKey] = useState<string>("style-0");
   const modalInnerRef = useRef<HTMLDivElement | null>(null);
   const scrollBoxRef = useRef<HTMLDivElement | null>(null);
@@ -128,7 +133,7 @@ export function PreferencesGuideModal({
       `}</style>
       <div ref={modalInnerRef} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ fontSize: 16, fontWeight: 700, color: "#F8FAFC" }}>
-          Style, Spoiler &amp; Vision Guide
+          Style, Spoiler, Vision &amp; Web Guide
         </div>
         <div
           ref={scrollBoxRef}
@@ -264,6 +269,42 @@ export function PreferencesGuideModal({
               </div>
               <div style={{ fontSize: 11, fontWeight: 400, color: focusedKey === "vision-0" ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
                 To prevent the Quick Access Menu from covering the game or blurring Steam Library, Deck Assist listens to your question first. Only if visual context is needed, it briefly tucks the menu away to capture a clean frame and reopens right here.
+              </div>
+            </GuideCardButton>
+
+            <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "#7DD3FC", marginTop: 6, marginBottom: 2 }}>
+              Smart Web Search
+            </div>
+            <GuideCardButton
+              className={`da-guide-btn${searchEnabled ? " da-guide-btn-active" : ""}`}
+              data-guide-key="search-0"
+              data-focused={focusedKey === "search-0" ? "true" : "false"}
+              onFocus={(e: any) => {
+                setFocusedKey("search-0");
+                centerCardInView(e.currentTarget as HTMLElement, "search-0");
+              }}
+              onBlur={() => setFocusedKey((cur) => (cur === "search-0" ? "" : cur))}
+              onMouseEnter={(e: any) => {
+                setFocusedKey("search-0");
+                centerCardInView(e.currentTarget as HTMLElement, "search-0");
+              }}
+              onClick={() => {
+                setFocusedKey("search-0");
+                const next = !searchEnabled;
+                setSearchEnabled(next);
+                onToggleSearch(next);
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
+                <span style={{ fontWeight: 600, fontSize: 12.5, color: focusedKey === "search-0" ? "#FFFFFF" : "#F8FAFC" }}>
+                  Auto-Search Only When Live Web Info Is Needed
+                </span>
+                <span style={{ fontSize: 10.5, fontWeight: 600, color: searchEnabled ? "#7DD3FC" : "#94A3B8" }}>
+                  {searchEnabled ? "On" : "Off"}
+                </span>
+              </div>
+              <div style={{ fontSize: 11, fontWeight: 400, color: focusedKey === "search-0" ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
+                To keep normal gameplay questions fast and avoid unnecessary search quota usage, Deck Assist answers directly first. Only when your question needs recent patches, live events, server status, compatibility updates, or real-time facts does it ground the answer with Google Search.
               </div>
             </GuideCardButton>
           </Focusable>

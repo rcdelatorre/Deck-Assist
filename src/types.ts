@@ -56,6 +56,7 @@ export interface PluginSettingsData {
   mic_sensitivity: number;
   voice_activation_mode: "push_to_talk" | "continuous";
   screen_vision_enabled: boolean;
+  search_grounding_enabled: boolean;
   last_focused_id?: string;
   has_api_key?: boolean;
   key_masked?: string;
@@ -68,6 +69,7 @@ export interface PluginSettingsPatch {
   mic_sensitivity?: number;
   voice_activation_mode?: "push_to_talk" | "continuous";
   screen_vision_enabled?: boolean;
+  search_grounding_enabled?: boolean;
   last_focused_id?: string;
   account_profile?: Partial<AccountProfile>;
 }
@@ -79,6 +81,9 @@ export interface TipData {
   category: string;
   contextScope?: string;
   usedVision?: boolean;
+  usedSearch?: boolean;
+  searchSources?: string[];
+  searchNote?: string;
   gameTitle?: string;
   transcript?: string;
 }
@@ -125,6 +130,7 @@ export interface VoiceStatePayload {
   seq?: number;
   backend: string;
   live_transcript?: string;
+  thinking_status?: string;
   mic_level?: number;
   gate_threshold?: number;
   speech_detected?: boolean;

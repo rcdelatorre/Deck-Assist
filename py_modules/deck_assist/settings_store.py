@@ -15,6 +15,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "mic_sensitivity": 68,
     "voice_activation_mode": "push_to_talk",
     "screen_vision_enabled": True,
+    "search_grounding_enabled": True,
     "last_focused_id": "",
     "account_profile": {
         "gamer_tag": "DeckPlayer",
@@ -127,6 +128,9 @@ class SettingsStore:
                 self.data["screen_vision_enabled"] = bool(
                     self.data.get("screen_vision_enabled", True)
                 )
+                self.data["search_grounding_enabled"] = bool(
+                    self.data.get("search_grounding_enabled", True)
+                )
                 self.data["last_focused_id"] = str(self.data.get("last_focused_id") or "")[:64]
                 for legacy_key in LEGACY_SETTINGS_KEYS:
                     self.data.pop(legacy_key, None)
@@ -183,6 +187,8 @@ class SettingsStore:
             )
         if "screen_vision_enabled" in clean:
             clean["screen_vision_enabled"] = bool(clean.get("screen_vision_enabled"))
+        if "search_grounding_enabled" in clean:
+            clean["search_grounding_enabled"] = bool(clean.get("search_grounding_enabled"))
         if "last_focused_id" in clean:
             clean["last_focused_id"] = str(clean.get("last_focused_id") or "")[:64]
         self.data.update(clean)

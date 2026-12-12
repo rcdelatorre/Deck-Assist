@@ -5,9 +5,20 @@ import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from .config_loader import GEMINI_CONFIG
+from .search_grounding import (
+    build_grounded_json_instruction,
+    clean_prose_fallback,
+    extract_grounding_sources,
+    extract_json_object,
+    strip_markdown_fences,
+)
 
 
-def _build_schema(schema_key: str, include_transcript: bool = False) -> Dict[str, Any]:
+def _build_schema(
+    schema_key: str,
+    include_transcript: bool = False,
+    include_search: bool = False,
+) -> Dict[str, Any]:
     spec = GEMINI_CONFIG["schemas"][schema_key]
     desc = spec["descriptions"]
     props: Dict[str, Any] = {}
@@ -16,6 +27,8 @@ def _build_schema(schema_key: str, include_transcript: bool = False) -> Dict[str
     for field in ("title", "tip", "actionCue", "category", "contextScope"):
         props[field] = {"type": "STRING", "description": desc[field]}
     props["needsScreen"] = {"type": "BOOLEAN", "description": desc["needsScreen"]}
+    if include_search and "needsWebSearch" in desc:
+        props["needsWebSearch"] = {"type": "BOOLEAN", "description": desc["needsWebSearch"]}
     return {
         "type": "OBJECT",
         "properties": props,
@@ -23,8 +36,10 @@ def _build_schema(schema_key: str, include_transcript: bool = False) -> Dict[str
     }
 
 
-TIP_RESPONSE_SCHEMA: Dict[str, Any] = _build_schema("tip", include_transcript=False)
-VOICE_RESPONSE_SCHEMA: Dict[str, Any] = _build_schema("voiceTip", include_transcript=True)
+TIP_RESPONSE_SCHEMA: Dict[str, Any] = _build_schema("tip", include_transcript=False, include_search=False)
+TIP_RESPONSE_WITH_SEARCH_SCHEMA: Dict[str, Any] = _build_schema("tip", include_transcript=False, include_search=True)
+VOICE_RESPONSE_SCHEMA: Dict[str, Any] = _build_schema("voiceTip", include_transcript=True, include_search=False)
+VOICE_RESPONSE_WITH_SEARCH_SCHEMA: Dict[str, Any] = _build_schema("voiceTip", include_transcript=True, include_search=True)
 
 
 def normalize_profile_fields(profile: Dict[str, Any]) -> None:
@@ -137,6 +152,8 @@ def build_system_instruction(
     game_ctx: Optional[Dict[str, Any]] = None,
     has_vision: bool = False,
     allow_screen_retry: bool = False,
+    allow_search_retry: bool = False,
+    use_search: bool = False,
 ) -> str:
     from .steam_context import format_telemetry_lines, is_non_game_title
 
@@ -234,6 +251,26 @@ def build_system_instruction(
             + 'Answer Steam Deck, gaming, or general questions directly and set contextScope="general" (or "game" if they name a specific game).'
         )
 
+    search_enabled = bool(settings.get("search_grounding_enabled", True))
+    search_rule = ""
+    if use_search:
+        search_rule = (
+            "GOOGLE SEARCH GROUNDING ACTIVE: Use verified search results for recent patches, live events, "
+            "dates, prices, compatibility, or server status. Do not include raw URLs in the tip."
+        )
+    elif search_enabled and allow_search_retry:
+        search_rule = (
+            "SMART WEB SEARCH: Set needsWebSearch=true ONLY if answering accurately strictly requires live or "
+            "post-cutoff web info (recent patches, current events, server status, release dates, latest facts); "
+            "otherwise false. Still provide your best helpful answer in tip."
+        )
+
+    output_contract = (
+        build_grounded_json_instruction(include_transcript=False)
+        if use_search
+        else "Return compact JSON strictly matching the schema."
+    )
+
     lines = [
         "You are Deck Assist, a fast, highly accurate Steam Deck assistant inside the Decky Loader Quick Access Menu.",
         "CRITICAL RULE: Directly and faithfully answer whatever the player actually asked. Be concrete and accurate.",
@@ -242,21 +279,14 @@ def build_system_instruction(
         f"Custom Notes: {profile.get('custom_context', '')}" if profile.get("custom_context") else "",
         f"Spoiler Policy ({spoiler}): {spoiler_rule}",
         f"Response Style ({style}): {style_rule}",
-        "Return compact JSON strictly matching the schema.",
+        search_rule,
+        output_contract,
     ]
     return "\n".join(line for line in lines if line)
 
 
 def strip_json_fences(raw: str) -> str:
-    txt = str(raw or "").strip()
-    if txt.startswith("```"):
-        lines = txt.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        txt = "\n".join(lines).strip()
-    return txt
+    return strip_markdown_fences(raw)
 
 
 VALID_CATEGORIES = frozenset(GEMINI_CONFIG["categories"])
@@ -267,34 +297,50 @@ def normalize_tip(
     game_title: str = "",
     is_game: bool = False,
     used_vision: bool = False,
+    used_search: bool = False,
+    search_sources: Optional[List[str]] = None,
+    grounding_chunks: Optional[Sequence[Dict[str, Any]]] = None,
+    search_note: str = "",
 ) -> Dict[str, Any]:
     default_scope = "game" if is_game else "general"
-    try:
-        parsed = json.loads(strip_json_fences(raw))
-        if isinstance(parsed, dict):
-            raw_scope = str(parsed.get("contextScope") or "").strip().lower()
-            scope = raw_scope if raw_scope in ("game", "general") else default_scope
-            raw_cat = str(parsed.get("category") or "").strip()
-            category = raw_cat if raw_cat in VALID_CATEGORIES else "Answer"
-            return {
-                "title": str(parsed.get("title") or "Deck Assist")[:72],
-                "tip": str(parsed.get("tip") or raw)[:900],
-                "actionCue": str(parsed.get("actionCue") or "Tap Ask Gemini by Voice to follow up.")[:96],
-                "category": category,
-                "contextScope": scope,
-                "usedVision": bool(used_vision),
-                "needsScreen": bool(parsed.get("needsScreen", False)),
-                "gameTitle": game_title if is_game else "SteamOS Home",
-            }
-    except (json.JSONDecodeError, TypeError, ValueError):
-        pass
+    resolved_sources = (
+        list(search_sources[:3])
+        if search_sources
+        else (extract_grounding_sources(grounding_chunks) if used_search else [])
+    )
+    resolved_note = str(search_note or "").strip()
+    parsed = extract_json_object(raw)
+    if isinstance(parsed, dict):
+        raw_scope = str(parsed.get("contextScope") or "").strip().lower()
+        scope = raw_scope if raw_scope in ("game", "general") else default_scope
+        raw_cat = str(parsed.get("category") or "").strip()
+        category = raw_cat if raw_cat in VALID_CATEGORIES else "Answer"
+        return {
+            "title": str(parsed.get("title") or "Deck Assist")[:72],
+            "tip": str(parsed.get("tip") or raw)[:900],
+            "actionCue": str(parsed.get("actionCue") or "Tap Ask Gemini by Voice to follow up.")[:96],
+            "category": category,
+            "contextScope": scope,
+            "usedVision": bool(used_vision),
+            "usedSearch": bool(used_search),
+            "searchSources": resolved_sources,
+            "searchNote": resolved_note,
+            "needsScreen": bool(parsed.get("needsScreen", False)),
+            "needsWebSearch": bool(parsed.get("needsWebSearch", False)),
+            "gameTitle": game_title if is_game else "SteamOS Home",
+        }
+    clean_fallback = clean_prose_fallback(raw) or str(raw or "")
     return {
         "title": "Assistant Response",
-        "tip": raw[:900],
+        "tip": clean_fallback[:900],
         "actionCue": "Tap Ask Gemini by Voice to follow up.",
         "category": "Answer",
         "contextScope": default_scope,
         "usedVision": bool(used_vision),
+        "usedSearch": bool(used_search),
+        "searchSources": resolved_sources,
+        "searchNote": resolved_note,
         "needsScreen": False,
+        "needsWebSearch": False,
         "gameTitle": game_title if is_game else "SteamOS Home",
     }

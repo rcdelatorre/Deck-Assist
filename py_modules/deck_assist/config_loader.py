@@ -21,6 +21,9 @@ _FALLBACK_CONFIG: Dict[str, Any] = {
         "transientCooldownSec": 15.0,
         "quotaCooldownSec": 180.0,
     },
+    "searchGrounding": {
+        "maxSources": 3,
+    },
     "categories": [
         "Answer",
         "Overview",
@@ -43,6 +46,7 @@ _FALLBACK_CONFIG: Dict[str, Any] = {
                 "category": "One of: Answer, Overview, Lore, Combat, Exploration, Build, Mechanics, Navigation, SteamOS, General.",
                 "contextScope": 'Set to "game" if the question is about the active game, or "general" if about SteamOS/hardware, a different game, or general topic.',
                 "needsScreen": "Set true ONLY when no screen image is attached yet AND seeing the current screen is required to answer accurately; otherwise false.",
+                "needsWebSearch": "Set true ONLY if answering accurately strictly requires live or post-cutoff web info (recent patches, current events, server status, release dates, latest facts); otherwise false.",
             },
         },
         "voiceTip": {
@@ -55,6 +59,7 @@ _FALLBACK_CONFIG: Dict[str, Any] = {
                 "category": "One of: Answer, Overview, Lore, Combat, Exploration, Build, Mechanics, Navigation, SteamOS, General.",
                 "contextScope": 'Set to "game" if the question is about the active game, or "general" if about SteamOS/hardware, a different game, or general topic.',
                 "needsScreen": "Set true ONLY when no screen image is attached yet AND seeing the current screen is required to answer accurately; otherwise false.",
+                "needsWebSearch": "Set true ONLY if answering accurately strictly requires live or post-cutoff web info (recent patches, current events, server status, release dates, latest facts); otherwise false.",
             },
         },
     },
@@ -71,7 +76,7 @@ def load_gemini_config() -> Dict[str, Any]:
             loaded = json.load(fh)
         if not isinstance(loaded, dict):
             return cfg
-        for section in ("models", "timeouts", "schemas"):
+        for section in ("models", "timeouts", "searchGrounding", "schemas"):
             if isinstance(loaded.get(section), dict):
                 cfg[section].update(loaded[section])
         if isinstance(loaded.get("categories"), list) and loaded["categories"]:

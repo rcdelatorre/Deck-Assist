@@ -30,6 +30,7 @@ from .qa_pipeline import (
     transcribe_audio_clip,
 )
 from .screen_vision import capture_screen_snapshot_sync, should_capture_vision
+from .search_grounding import should_use_web_search
 from .settings_store import ConversationHistory, SettingsStore
 from .steam_context import SteamContextResolver
 
@@ -99,6 +100,7 @@ class VoiceSessionController:
         self._voice_last_transcript: str = ""
         self._voice_last_tip: Optional[Dict[str, Any]] = None
         self._voice_last_error: str = ""
+        self._voice_thinking_status: str = ""
 
         self._capture = NativeCaptureRunner(
             settings=settings,
@@ -151,6 +153,7 @@ class VoiceSessionController:
             self._voice_last_transcript = transcript
         self._voice_last_tip = tip_data
         self._voice_last_error = ""
+        self._voice_thinking_status = ""
         self._voice_seq += 1
         self._voice_state = VoiceState.IDLE.value
 
@@ -158,6 +161,7 @@ class VoiceSessionController:
         if clear_retry:
             self._retry.clear()
         self._voice_state = VoiceState.IDLE.value
+        self._voice_thinking_status = ""
         self._voice_last_error = message
         self._voice_seq += 1
         return {"error": message, "can_retry_last": self._retry.has_retryable()}
@@ -286,6 +290,7 @@ class VoiceSessionController:
             "seq": self._voice_seq,
             "backend": self._capture.backend,
             "live_transcript": self._voice_live_transcript,
+            "thinking_status": self._voice_thinking_status,
             "mic_level": self._voice_live_level,
             "gate_threshold": self._settings.get_gate_threshold(),
             "speech_detected": self._voice_speech_detected,
@@ -365,6 +370,7 @@ class VoiceSessionController:
         async with self._voice_lock:
             await self._cleanup_voice_proc()
             self._voice_state = VoiceState.IDLE.value
+            self._voice_thinking_status = ""
             self._voice_live_transcript = ""
             self._voice_live_level = 0
             self._voice_speech_detected = False
@@ -541,10 +547,13 @@ class VoiceSessionController:
         self._retry.transcript = cleaned
         vision_enabled = bool(self._settings.data.get("screen_vision_enabled", True))
         needs_vision = bool(vision_enabled and should_capture_vision(cleaned, is_game=is_game))
+        search_enabled = bool(self._settings.data.get("search_grounding_enabled", True))
+        needs_web_search = bool(not needs_vision and should_use_web_search(cleaned, is_game=is_game, search_enabled=search_enabled))
         return {
             "ok": True,
             "transcript": cleaned,
             "needs_vision": needs_vision,
+            "needs_web_search": needs_web_search,
             "needs_audio_fallback": False,
         }
 
@@ -600,7 +609,10 @@ class VoiceSessionController:
                     capture_screen_snapshot_sync, self._decky_user, 1.5, self._logger
                 )
 
+            self._voice_thinking_status = ""
             cleaned = str(transcript or "").strip().strip('"').strip("'")
+            def _on_status(msg: str) -> None:
+                self._voice_thinking_status = msg
             if cleaned:
                 self._pending_voice_audio_b64 = ""
                 self._retry.transcript = cleaned
@@ -618,8 +630,10 @@ class VoiceSessionController:
                     allow_screen_retry=allow_screen_retry,
                     schema=TIP_RESPONSE_SCHEMA,
                     total_budget_sec=9.5,
+                    on_status=_on_status,
                 )
                 if needs_retry:
+                    self._voice_thinking_status = ""
                     return {"ok": True, "needs_screen_retry": True, "transcript": cleaned}
                 self._retry.clear()
                 self._record_tip_success(tip_data, cleaned)
@@ -654,7 +668,28 @@ class VoiceSessionController:
                 )
             if needs_retry:
                 self._retry.transcript = cleaned_mm
+                self._voice_thinking_status = ""
                 return {"ok": True, "needs_screen_retry": True, "transcript": cleaned_mm}
+            search_enabled = bool(self._settings.data.get("search_grounding_enabled", True))
+            if search_enabled and tip_data_mm.get("needsWebSearch") and cleaned_mm:
+                self._retry.transcript = cleaned_mm
+                tip_data_mm, _ = await run_text_qa_turn(
+                    gemini=self._gemini,
+                    settings_data=self._settings.data,
+                    history=self._history,
+                    ctx=ctx,
+                    question_text=cleaned_mm,
+                    scene_context=scene_context,
+                    shot_b64=shot_b64,
+                    shot_mime=shot_mime,
+                    vision_enabled=vision_enabled,
+                    allow_screen_retry=False,
+                    schema=TIP_RESPONSE_SCHEMA,
+                    total_budget_sec=9.5,
+                    force_search=True,
+                    allow_search_retry=False,
+                    on_status=_on_status,
+                )
             self._retry.clear()
             self._record_tip_success(tip_data_mm, cleaned_mm)
             return {"ok": True, "transcript": cleaned_mm, "tipData": tip_data_mm}
@@ -664,6 +699,7 @@ class VoiceSessionController:
             return self._record_error(format_gemini_error(str(exc)))
         finally:
             self._pending_voice_audio_b64 = ""
+            self._voice_thinking_status = ""
 
     async def retry_last_voice_assist(
         self,
