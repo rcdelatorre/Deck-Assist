@@ -40,7 +40,7 @@ It automatically understands **what game you are playing**, reads **SteamOS hard
 
 - **Hands-Free Voice Q&A Inside `•••` Menu**: Tap **Ask Gemini by Voice**, speak naturally, see live transcribed words in real time, and tap **Stop & Send**.
 - **Smart Screen Vision (Auto-Peek)**: When you ask *"What is this icon?"* or *"How do I beat this boss?"*, Deck Assist detects that visual context is needed, briefly tucks away the Quick Access Menu so it doesn't cover your game or blur your Steam Library, captures one clean frame, and reopens automatically. General questions skip the peek completely.
-- **Smart Web Search (Google Search Grounding)**: Automatically grounds answers with live Google Search **only** when a question needs recent patches, live events, server status, release dates, ProtonDB updates, or real-time facts—keeping normal gameplay questions fast with zero extra search quota usage.
+- **Smart Web Search (100% Free Public APIs)**: Grounds answers with live **Steam Store, Steam News, Steam Concurrent Players, ProtonDB, Wikipedia, and Hacker News** public JSON APIs **only** when a question needs recent patches, prices, player counts, ProtonDB compatibility, or real-world facts—zero search API keys or paid grounding tiers required.
 - **Game & Hardware Context Awareness**: Detects running Steam games, non-Steam shortcuts, Proton runtime, achievements, playtime, FPS cap, battery percentage, and APU temperature.
 - **Spoiler Guard**: Choose **Strict (No Spoilers)**, **Balanced**, or **Full Walkthrough** so you never get late-game story or boss spoilers unless you want them.
 - **Assistant Styles**: Switch between **Concise HUD** (ultra-short 3-second callouts), **Tactical** (dodge timings, counters, builds), and **Lore & Secrets**.
@@ -145,7 +145,7 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 | **Assistant Style** | **Concise HUD** / **Tactical** / **Lore & Secrets** | Controls answer length and focus—from 3-second HUD callouts to combat timings or deep world lore. Default: `concise`. |
 | **Spoiler Guard** | **Strict** / **Balanced** / **Full Walkthrough** | Controls whether late-game boss names, story twists, and endings can be mentioned. Default: `full`. |
 | **Screen Vision Context** | **On** / **Off** (Default: `On`) | Allows smart on-demand screen peeks only when your question needs visual context (HUD icons, menus, puzzles, unnamed enemies). |
-| **Smart Web Search** | **On** / **Off** (Default: `On`) | Enables two-stage Google Search grounding only when your question strictly requires live or post-cutoff web info (recent patches, server status, release dates). Disable for zero extra prompt overhead. |
+| **Smart Web Search** | **On** / **Off** (Default: `On`) | Enables two-stage live lookups via free public **Steam, ProtonDB, Wikipedia, and Hacker News** JSON APIs only when your question needs patches, prices, compatibility, or real-world facts. Disable for zero extra lookup overhead. |
 
 ---
 
@@ -171,7 +171,7 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 <summary><strong>3. "Gemini servers are temporarily busy (HTTP 503)" or rate limit (HTTP 429)</strong></summary>
 
 - Deck Assist automatically retries and fails over between Gemini models (`gemini-4-hydrogen` and `gemini-3.1-flash-lite`). Wait 5–10 seconds and ask again if Google's servers are experiencing a brief traffic spike.
-- **Note on Smart Web Search & Free-Tier Keys**: Google Search Grounding has a separate Gemini API quota/tier allowance. If your API key hits a Search Grounding limit (`HTTP 429`), Deck Assist automatically falls back to an ungrounded answer with an inline notice so your question still gets answered immediately.
+- **Note on Smart Web Search**: Smart Web Search uses **100% free, zero-key public JSON APIs** (**Steam Store, Steam News, Steam Concurrent Players, ProtonDB, Wikipedia, and Hacker News**) instead of paid Google Search grounding—so it works seamlessly with free-tier Gemini API keys without consuming extra search quota.
 
 </details>
 
@@ -211,13 +211,13 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
   - `src/utils/` (`audio.ts`, `qamScroll.ts`, `steamClient.ts`) — PCM/WAV encoding, smart QAM scroll clamping, and Steam client context extraction.
 - **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules driven by shared `gemini_config.json`:
   - `gemini_client.py`, `http_pool.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` header), RFC 6455 Live WebSocket client & hedged model failover.
-  - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, smart Google Search grounding detection, typed `VoiceState` state machine, and native subprocess PCM capture.
+  - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py`, `live_gaming_apis.py`, `open_web_apis.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, smart live-intent gating, zero-key Steam/ProtonDB/Wikipedia/Hacker News live JSON enrichment, typed `VoiceState` state machine, and native subprocess PCM capture.
   - `settings_store.py` — Atomic `0600` local settings persistence, key masking, and bounded conversation history.
   - `steam_context.py` — Steam library VDF/ACF, non-Steam `shortcuts.vdf`, `/proc` process detection, and `/sys` hardware telemetry.
   - `screen_vision.py` — 4-tier compositor capture (`kmsgrab`, PipeWire GStreamer, Wayland `grim`, X11), black-frame rejection, and visual-intent gating.
   - `audio_dsp.py` — PCM16 WAV framing, silence trimming, speech gate, gain scaling, and PipeWire/Pulse environment resolution.
   - `wifi_key_server.py` & `qr_encoder.py` — Ephemeral PIN-locked LAN key receiver and pure-Python ISO/IEC 18004 QR generator.
-- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_gemini_client.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
+- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_gemini_client.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
 
 ---
 

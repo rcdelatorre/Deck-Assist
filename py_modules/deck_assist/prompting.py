@@ -6,9 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .config_loader import GEMINI_CONFIG
 from .search_grounding import (
-    build_grounded_json_instruction,
     clean_prose_fallback,
-    extract_grounding_sources,
     extract_json_object,
     strip_markdown_fences,
 )
@@ -153,7 +151,7 @@ def build_system_instruction(
     has_vision: bool = False,
     allow_screen_retry: bool = False,
     allow_search_retry: bool = False,
-    use_search: bool = False,
+    has_live_context: bool = False,
 ) -> str:
     from .steam_context import format_telemetry_lines, is_non_game_title
 
@@ -253,23 +251,17 @@ def build_system_instruction(
 
     search_enabled = bool(settings.get("search_grounding_enabled", True))
     search_rule = ""
-    if use_search:
+    if has_live_context:
         search_rule = (
-            "GOOGLE SEARCH GROUNDING ACTIVE: Use verified search results for recent patches, live events, "
-            "dates, prices, compatibility, or server status. Do not include raw URLs in the tip."
+            "LIVE PUBLIC API DATA ATTACHED: Ground your answer in the verified Steam, ProtonDB, "
+            "Wikipedia, or Hacker News data included in the prompt. Do not include raw URLs in the tip."
         )
     elif search_enabled and allow_search_retry:
         search_rule = (
             "SMART WEB SEARCH: Set needsWebSearch=true ONLY if answering accurately strictly requires live or "
-            "post-cutoff web info (recent patches, current events, server status, release dates, latest facts); "
+            "external facts (recent patches, current prices, ProtonDB compatibility, release dates, real-world facts); "
             "otherwise false. Still provide your best helpful answer in tip."
         )
-
-    output_contract = (
-        build_grounded_json_instruction(include_transcript=False)
-        if use_search
-        else "Return compact JSON strictly matching the schema."
-    )
 
     lines = [
         "You are Deck Assist, a fast, highly accurate Steam Deck assistant inside the Decky Loader Quick Access Menu.",
@@ -280,7 +272,7 @@ def build_system_instruction(
         f"Spoiler Policy ({spoiler}): {spoiler_rule}",
         f"Response Style ({style}): {style_rule}",
         search_rule,
-        output_contract,
+        "Return compact JSON strictly matching the schema.",
     ]
     return "\n".join(line for line in lines if line)
 
@@ -299,15 +291,11 @@ def normalize_tip(
     used_vision: bool = False,
     used_search: bool = False,
     search_sources: Optional[List[str]] = None,
-    grounding_chunks: Optional[Sequence[Dict[str, Any]]] = None,
     search_note: str = "",
 ) -> Dict[str, Any]:
     default_scope = "game" if is_game else "general"
-    resolved_sources = (
-        list(search_sources[:3])
-        if search_sources
-        else (extract_grounding_sources(grounding_chunks) if used_search else [])
-    )
+    max_sources = int(GEMINI_CONFIG.get("searchGrounding", {}).get("maxSources", 3))
+    resolved_sources = [str(s).strip()[:42] for s in (search_sources or []) if str(s).strip()][:max_sources]
     resolved_note = str(search_note or "").strip()
     parsed = extract_json_object(raw)
     if isinstance(parsed, dict):

@@ -14,7 +14,7 @@ Deck Assist is designed so Steam Deck owners remain in complete control of their
 ## 3. Ephemeral Voice, Screen Vision & Web Search Handling
 - **Voice Audio**: Captured temporarily during an active recording, trimmed/normalized in memory, sent to Gemini for transcription/answering, and deleted immediately afterward.
 - **Screen Vision**: Only triggers when enabled **and** when your question requires visual context (unless disabled in preferences). Captured frames live briefly in memory (max 30 seconds TTL) and are discarded as soon as the response completes.
-- **Smart Web Search**: Only invokes Google Search Grounding inside Gemini when **Smart Web Search** is enabled **and** your question requires live or post-cutoff information (patches, server status, prices, compatibility). Disabling the toggle prevents any web-grounding calls or prompt hints.
+- **Smart Web Search (Free Public JSON APIs Only)**: Only queries live external sources when **Smart Web Search** is enabled **and** your question requires live or post-cutoff information (patches, server status, prices, ProtonDB compatibility, or real-world/tech facts). Uses only public, credential-free HTTPS endpoints on `store.steampowered.com`, `api.steampowered.com`, `www.protondb.com`, `en.wikipedia.org`, and `hn.algolia.com` with strict timeouts, size caps, and HTML/URL stripping—never paid search trackers or user-identifying queries. Disabling the toggle prevents any external web lookups or prompt hints.
 
 ## 4. Ephemeral Wi-Fi Key Setup Server
 - Only runs while **Wi-Fi Key Setup (QR)** is active.

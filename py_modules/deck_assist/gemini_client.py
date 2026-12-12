@@ -24,7 +24,6 @@ from .prompting import (
     pick_preferred_error,
     strip_json_fences,
 )
-from .search_grounding import is_search_tool_rejection
 
 _MODELS_CFG = GEMINI_CONFIG["models"]
 _TIMEOUTS_CFG = GEMINI_CONFIG["timeouts"]
@@ -130,7 +129,6 @@ class GeminiClient:
         stream_cap_sec: Optional[float] = None,
         use_sse: Optional[bool] = None,
         abort_event: Optional[threading.Event] = None,
-        use_search: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
         api_key = self._get_api_key()
         if not api_key:
@@ -144,11 +142,8 @@ class GeminiClient:
         payload: Dict[str, Any] = {"contents": [{"role": "user", "parts": parts}]}
         if system_instruction:
             payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-        if use_search:
-            payload["tools"] = [{"google_search": {}}]
         gen_cfg: Dict[str, Any] = {}
-        # Gemini rejects responseMimeType/responseSchema when search tools are enabled.
-        if json_mode and not use_search:
+        if json_mode:
             gen_cfg["responseMimeType"] = "application/json"
             gen_cfg["responseSchema"] = response_schema or TIP_RESPONSE_SCHEMA
         if model == "gemini-4-hydrogen":
@@ -186,7 +181,6 @@ class GeminiClient:
         stream_cap_sec: Optional[float] = None,
         use_sse: Optional[bool] = None,
         abort_event: Optional[threading.Event] = None,
-        use_search: bool = False,
     ) -> str:
         text_out, _meta = self.call_single_model_once_with_meta(
             model,
@@ -198,7 +192,6 @@ class GeminiClient:
             stream_cap_sec=stream_cap_sec,
             use_sse=use_sse,
             abort_event=abort_event,
-            use_search=use_search,
         )
         return text_out
 
@@ -212,7 +205,6 @@ class GeminiClient:
         timeout_sec: float,
         stagger_sec: float,
         stream_cap_sec: Optional[float] = None,
-        use_search: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
         abort_event = threading.Event()
         if len(ordered) <= 1:
@@ -227,7 +219,6 @@ class GeminiClient:
                     timeout_sec=timeout_sec,
                     stream_cap_sec=stream_cap_sec,
                     abort_event=abort_event,
-                    use_search=use_search,
                 )
                 self.clear_model_cooldown(model)
                 return out
@@ -250,7 +241,6 @@ class GeminiClient:
                 stream_cap_sec,
                 None,
                 abort_event,
-                use_search,
             )
         ] = first_model
 
@@ -268,7 +258,6 @@ class GeminiClient:
                         stream_cap_sec,
                         None,
                         abort_event,
-                        use_search,
                     )
                 ] = m
         else:
@@ -285,8 +274,7 @@ class GeminiClient:
                     if is_auth_error(msg):
                         abort_event.set()
                         raise RuntimeError(format_gemini_error(msg))
-                    if not (use_search and (is_quota_error(msg) or is_search_tool_rejection(msg))):
-                        self.mark_model_cooldown(first_model, msg)
+                    self.mark_model_cooldown(first_model, msg)
                     errors.append(exc)
                     if self._logger is not None:
                         self._logger.warning(f"Model {first_model} failed ({msg}), switching immediately to fallback")
@@ -304,7 +292,6 @@ class GeminiClient:
                         stream_cap_sec,
                         None,
                         abort_event,
-                        use_search,
                     )
                 ] = m
 
@@ -323,8 +310,7 @@ class GeminiClient:
                 if is_auth_error(msg):
                     abort_event.set()
                     raise RuntimeError(format_gemini_error(msg))
-                if not (use_search and (is_quota_error(msg) or is_search_tool_rejection(msg))):
-                    self.mark_model_cooldown(model, msg)
+                self.mark_model_cooldown(model, msg)
                 errors.append(exc)
                 if self._logger is not None:
                     self._logger.warning(f"Model {model} failed ({msg})")
@@ -339,7 +325,6 @@ class GeminiClient:
         models: Tuple[str, ...] = DEFAULT_MODELS,
         response_schema: Optional[Dict[str, Any]] = None,
         timeout_sec: float = 9.5,
-        use_search: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
         last_err: Optional[Exception] = None
         active_schema = response_schema or TIP_RESPONSE_SCHEMA
@@ -391,23 +376,18 @@ class GeminiClient:
                     eff_first_byte,
                     eff_stagger,
                     stream_cap_sec=eff_stream_cap,
-                    use_search=use_search,
                 )
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
                 if is_auth_error(msg):
                     raise RuntimeError(format_gemini_error(msg))
-                if use_search and (is_quota_error(msg) or is_search_tool_rejection(msg)):
-                    break
                 saw_transient = is_transient_error(msg)
                 now_mono = time.monotonic()
                 saw_all_quota = all(
                     self._model_quota_until.get(m, 0.0) > now_mono for m in models
                 )
 
-        if use_search and last_err is not None and (is_quota_error(str(last_err)) or is_search_tool_rejection(str(last_err))):
-            raise last_err
         raise RuntimeError(format_gemini_error(str(last_err or "All Gemini models failed")))
 
     def call_model_sync(
@@ -418,7 +398,6 @@ class GeminiClient:
         models: Tuple[str, ...] = DEFAULT_MODELS,
         response_schema: Optional[Dict[str, Any]] = None,
         timeout_sec: float = 9.5,
-        use_search: bool = False,
     ) -> str:
         text_out, _meta = self.call_model_with_meta_sync(
             parts,
@@ -427,7 +406,6 @@ class GeminiClient:
             models=models,
             response_schema=response_schema,
             timeout_sec=timeout_sec,
-            use_search=use_search,
         )
         return text_out
 

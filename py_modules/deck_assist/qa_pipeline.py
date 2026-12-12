@@ -30,7 +30,7 @@ from .gemini_client import (
 )
 from .search_grounding import (
     extract_json_object,
-    get_search_fallback_note,
+    gather_free_live_context,
     is_search_stub_tip,
     should_use_web_search,
 )
@@ -143,7 +143,6 @@ async def _call_model_turn(
     json_mode: bool,
     schema: Optional[Dict[str, Any]],
     total_budget_sec: Optional[float],
-    use_search: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
     with_meta = getattr(gemini, "call_model_with_meta_sync", None)
     if callable(with_meta):
@@ -155,7 +154,6 @@ async def _call_model_turn(
             GeminiClient.DEFAULT_MODELS,
             schema,
             total_budget_sec,
-            use_search,
         )
     raw = await asyncio.to_thread(
         gemini.call_model_sync,
@@ -220,11 +218,17 @@ async def run_text_qa_turn(
         )
         if part
     )
-    parts: list = [image_part, {"text": text_prompt}] if image_part else [{"text": text_prompt}]
+    def _build_parts(extra_context: str = "") -> list:
+        prompt_text = f"{text_prompt}\n\n{extra_context}" if extra_context else text_prompt
+        return [image_part, {"text": prompt_text}] if image_part else [{"text": prompt_text}]
 
-    async def _run_pass(use_search_pass: bool, allow_retry_flag: bool) -> Dict[str, Any]:
-        if use_search_pass and on_status is not None:
-            on_status("Searching the web for up-to-date info...")
+    async def _run_pass(
+        allow_retry_flag: bool,
+        live_ctx: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        context_block = str((live_ctx or {}).get("contextBlock") or "").strip()
+        sources = list((live_ctx or {}).get("sources") or [])[:3]
+        has_live = bool(context_block)
         sys_instr = build_system_instruction(
             settings_data,
             resolved_title,
@@ -232,60 +236,58 @@ async def run_text_qa_turn(
             is_game=is_game,
             game_ctx=ctx,
             has_vision=has_vision,
-            allow_screen_retry=can_retry_screen and not use_search_pass,
+            allow_screen_retry=can_retry_screen and not has_live,
             allow_search_retry=allow_retry_flag,
-            use_search=use_search_pass,
+            has_live_context=has_live,
         )
-        if use_search_pass:
-            active_schema = None
-        elif allow_retry_flag and (schema is None or schema is TIP_RESPONSE_SCHEMA):
+        if allow_retry_flag and (schema is None or schema is TIP_RESPONSE_SCHEMA):
             active_schema = TIP_RESPONSE_WITH_SEARCH_SCHEMA
         else:
             active_schema = schema or TIP_RESPONSE_SCHEMA
-        raw_out, meta = await _call_model_turn(
+        raw_out, _meta = await _call_model_turn(
             gemini,
-            parts,
+            _build_parts(context_block),
             sys_instr,
-            not use_search_pass,
+            True,
             active_schema,
             total_budget_sec,
-            use_search=use_search_pass,
         )
-        chunks = meta.get("grounding_chunks") if isinstance(meta, dict) else None
         return normalize_tip(
             raw_out,
             resolved_title,
             is_game=is_game,
             used_vision=has_vision,
-            used_search=use_search_pass,
-            grounding_chunks=chunks,
+            used_search=has_live,
+            search_sources=sources,
+        )
+
+    async def _fetch_live_context() -> Dict[str, Any]:
+        if on_status is not None:
+            on_status("Checking Steam, ProtonDB & public web APIs...")
+        active_app_id = int(ctx.get("appid") or ctx.get("appId") or 0)
+        return await asyncio.to_thread(
+            gather_free_live_context,
+            question_text,
+            resolved_title,
+            active_app_id,
+            is_game,
         )
 
     if stage_a_search:
-        try:
-            tip_data = await _run_pass(use_search_pass=True, allow_retry_flag=False)
-        except Exception as exc:
-            fallback_note = get_search_fallback_note(str(exc))
-            if not fallback_note:
-                raise
-            tip_data = await _run_pass(use_search_pass=False, allow_retry_flag=False)
-            tip_data["searchNote"] = fallback_note
+        live_ctx = await _fetch_live_context()
+        tip_data = await _run_pass(allow_retry_flag=False, live_ctx=live_ctx)
     else:
-        tip_data = await _run_pass(use_search_pass=False, allow_retry_flag=can_retry_search)
+        tip_data = await _run_pass(allow_retry_flag=can_retry_search)
         if can_retry_screen and tip_data.get("needsScreen"):
             return (tip_data, True)
         if can_retry_search and tip_data.get("needsWebSearch"):
-            try:
-                tip_data = await _run_pass(use_search_pass=True, allow_retry_flag=False)
-            except Exception as exc:
-                fallback_note = get_search_fallback_note(str(exc))
-                if not fallback_note:
-                    raise
-                if is_search_stub_tip(str(tip_data.get("tip") or "")):
-                    tip_data = await _run_pass(use_search_pass=False, allow_retry_flag=False)
-                else:
-                    tip_data["needsWebSearch"] = False
-                tip_data["searchNote"] = fallback_note
+            live_ctx = await _fetch_live_context()
+            if str(live_ctx.get("contextBlock") or "").strip():
+                tip_data = await _run_pass(allow_retry_flag=False, live_ctx=live_ctx)
+            elif is_search_stub_tip(str(tip_data.get("tip") or "")):
+                tip_data = await _run_pass(allow_retry_flag=False)
+            else:
+                tip_data["needsWebSearch"] = False
 
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, True)
@@ -335,7 +337,7 @@ async def run_multimodal_voice_qa_turn(
         has_vision=has_vision,
         allow_screen_retry=can_retry_screen,
         allow_search_retry=can_retry_search,
-        use_search=False,
+        has_live_context=False,
     )
     history_block = history.format_block()
     voice_prompt = "\n".join(
@@ -361,7 +363,6 @@ async def run_multimodal_voice_qa_turn(
         True,
         voice_schema,
         9.5,
-        use_search=False,
     )
     cleaned_mm = extract_transcript_from_voice_json(raw)
     if not cleaned_mm or "[inaudible]" in cleaned_mm.lower() or len(cleaned_mm) < 2:

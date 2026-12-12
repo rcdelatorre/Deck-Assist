@@ -212,7 +212,7 @@ export function PreferencesSection({
         <div data-assist-focus="web-search" style={{ width: "100%" }}>
           <ToggleField
             label="Smart Web Search"
-            description="Auto-ground: searches the web only when your question needs live or recent info"
+            description="Auto-lookup: checks free Steam, ProtonDB & Wikipedia APIs only when needed"
             checked={Boolean(settings.search_grounding_enabled ?? true)}
             onChange={(val: boolean) => {
               onRecordFocus("web-search");

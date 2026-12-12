@@ -4,19 +4,15 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py_modules")))
 
 from deck_assist.qa_pipeline import run_text_qa_turn
 from deck_assist.search_grounding import (
-    SEARCH_QUOTA_FALLBACK_NOTE,
-    SEARCH_UNAVAILABLE_FALLBACK_NOTE,
     clean_prose_fallback,
-    extract_grounding_sources,
     extract_json_object,
-    get_search_fallback_note,
     is_search_stub_tip,
-    is_search_tool_rejection,
     should_use_web_search,
 )
 from deck_assist.settings_store import ConversationHistory, SettingsStore
@@ -35,14 +31,14 @@ class RecordingGeminiClient:
         models,
         schema,
         total_budget_sec,
-        use_search=False,
     ):
+        text_parts = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p]
         self.calls.append(
             {
+                "prompt": "\n".join(text_parts),
                 "sys_instr": sys_instr,
                 "json_mode": json_mode,
                 "schema": schema,
-                "use_search": use_search,
             }
         )
         item = self.responses.pop(0)
@@ -78,10 +74,8 @@ class SearchGroundingTests(unittest.TestCase):
         for q in telemetry:
             self.assertFalse(should_use_web_search(q, is_game=True, search_enabled=True), msg=f"Expected False: {q}")
 
-        # Explicit SteamOS / ProtonDB override still grounds
         self.assertTrue(should_use_web_search("Latest SteamOS 3.7 battery fix patch notes", is_game=False, search_enabled=True))
 
-        # Visual screen questions must stay on Screen Vision unless paired with explicit live signal
         visual_only = [
             "What is this icon on my screen today?",
             "How do I beat this boss?",
@@ -94,7 +88,6 @@ class SearchGroundingTests(unittest.TestCase):
                 msg=f"Expected Vision priority False: {q}",
             )
 
-        # Visual + explicit live patch override triggers Stage A
         self.assertTrue(
             should_use_web_search("How do I beat this boss after the latest nerf?", is_game=True, search_enabled=True)
         )
@@ -112,7 +105,7 @@ class SearchGroundingTests(unittest.TestCase):
             should_use_web_search("Latest Elden Ring patch notes today", is_game=True, search_enabled=False)
         )
 
-    def test_extract_json_object_and_sources_and_rejection(self):
+    def test_extract_json_object_and_stub_detection(self):
         fenced = 'Sure! Here is what I found:\n```json\n{"title":"Patch 1.12","tip":"Boss HP reduced {slightly} in \\"phase 1\\".","actionCue":"Update game","category":"Answer","contextScope":"game"}\n```\nHope that helps!'
         parsed = extract_json_object(fenced)
         self.assertIsNotNone(parsed)
@@ -121,146 +114,119 @@ class SearchGroundingTests(unittest.TestCase):
 
         self.assertIsNone(extract_json_object("No JSON at all here"))
         self.assertEqual(clean_prose_fallback("## **Quick** Answer\nUse `ice`."), "Quick Answer Use ice.")
-
-        chunks = [
-            {"web": {"title": "Elden Ring Wiki", "uri": "https://eldenring.wiki.fextralife.com/Patches"}},
-            {"web": {"title": "Elden Ring Wiki", "uri": "https://eldenring.wiki.fextralife.com/Other"}},
-            {"web": {"title": "", "uri": "https://www.protondb.com/app/1245620"}},
-            {"web": {"title": "", "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"}},
-            {"web": {"title": "SteamDB", "uri": "https://steamdb.info/"}},
-            {"web": {"title": "Fourth Ignored", "uri": "https://example.com"}},
-        ]
-        self.assertEqual(extract_grounding_sources(chunks, max_sources=3), ["Elden Ring Wiki", "protondb.com", "SteamDB"])
-
-        self.assertTrue(is_search_tool_rejection("HTTP 400 INVALID_ARGUMENT: google_search tool unsupported"))
-        self.assertFalse(is_search_tool_rejection("HTTP 503 Service Unavailable"))
-        self.assertFalse(is_search_tool_rejection("HTTP 400 INVALID_ARGUMENT: bad image mimeType"))
-        self.assertEqual(get_search_fallback_note("429 RESOURCE_EXHAUSTED"), SEARCH_QUOTA_FALLBACK_NOTE)
-        self.assertEqual(
-            get_search_fallback_note("HTTP 400 INVALID_ARGUMENT: google_search tool unsupported"),
-            SEARCH_UNAVAILABLE_FALLBACK_NOTE,
-        )
-        self.assertEqual(get_search_fallback_note("HTTP 503 Service Unavailable"), "")
         self.assertTrue(is_search_stub_tip("Let me verify live info."))
         self.assertFalse(is_search_stub_tip("Astro Bot won Game of the Year at The Game Awards 2024."))
 
-    def test_qa_pipeline_two_stage_and_zero_overhead_toggle_off(self):
+    def test_qa_pipeline_free_api_prefetch_and_stage_b_escalation(self):
         tmpdir = tempfile.TemporaryDirectory()
         try:
             store = SettingsStore(os.path.join(tmpdir.name, "settings.json"))
             history = ConversationHistory()
-            ctx = {"title": "Elden Ring", "is_game": True}
+            ctx = {"title": "Elden Ring", "appid": 1245620, "is_game": True}
 
-            # 1. Toggle OFF: zero search schema/prompt overhead
+            # 1. Toggle OFF: zero search schema/prompt overhead & zero API fetches
             store.apply_update({"search_grounding_enabled": False})
             client_off = RecordingGeminiClient(
                 [(json.dumps({"title": "Latest", "tip": "Check notes.", "actionCue": "Read changelog", "category": "Answer", "contextScope": "game", "needsScreen": False}), {})]
             )
-            tip_off, needs_scr = asyncio.run(
-                run_text_qa_turn(client_off, store.data, history, ctx, "What is the latest Elden Ring patch?")
-            )
+            with patch("deck_assist.qa_pipeline.gather_free_live_context") as fetch_mock_off:
+                tip_off, needs_scr = asyncio.run(
+                    run_text_qa_turn(client_off, store.data, history, ctx, "What is the latest Elden Ring patch?")
+                )
+            fetch_mock_off.assert_not_called()
             self.assertFalse(needs_scr)
             self.assertFalse(tip_off["usedSearch"])
             self.assertEqual(len(client_off.calls), 1)
-            self.assertFalse(client_off.calls[0]["use_search"])
             self.assertNotIn("needsWebSearch", client_off.calls[0]["schema"]["properties"])
             self.assertNotIn("SMART WEB SEARCH", client_off.calls[0]["sys_instr"])
 
-            # 2. Normal gameplay with Toggle ON: 1 ungrounded call
+            # 2. Normal gameplay with Toggle ON: 1 ungrounded call with needsWebSearch available
             store.apply_update({"search_grounding_enabled": True})
             client_norm = RecordingGeminiClient(
                 [(json.dumps({"title": "Parry", "tip": "Watch the downward wrist twitch.", "actionCue": "L2 on drop", "category": "Combat", "contextScope": "game", "needsScreen": False, "needsWebSearch": False}), {})]
             )
-            tip_norm, _ = asyncio.run(
-                run_text_qa_turn(client_norm, store.data, history, ctx, "How do I parry Margit?")
-            )
+            with patch("deck_assist.qa_pipeline.gather_free_live_context") as fetch_mock_norm:
+                tip_norm, _ = asyncio.run(
+                    run_text_qa_turn(client_norm, store.data, history, ctx, "How do I parry Margit?")
+                )
+            fetch_mock_norm.assert_not_called()
             self.assertEqual(len(client_norm.calls), 1)
-            self.assertFalse(client_norm.calls[0]["use_search"])
             self.assertFalse(tip_norm["usedSearch"])
             self.assertIn("needsWebSearch", client_norm.calls[0]["schema"]["properties"])
 
-            # 3. Stage A trigger: immediate 1-pass grounded call
+            # 3. Stage A trigger: pre-fetches free APIs first -> single schema-enforced Gemini call
             client_stage_a = RecordingGeminiClient(
                 [(
-                    json.dumps({"title": "Patch 1.12.3", "tip": "Rolling Sparks ash damage was tuned down.", "actionCue": "Swap AoW", "category": "Build", "contextScope": "game"}),
-                    {"grounding_chunks": [{"web": {"title": "Bandai Namco", "uri": "https://bandainamcoent.com"}}]},
+                    json.dumps({"title": "Patch 1.12.3", "tip": "Rolling Sparks ash damage was tuned down.", "actionCue": "Swap AoW", "category": "Build", "contextScope": "game", "needsScreen": False}),
+                    {},
                 )]
             )
-            tip_a, _ = asyncio.run(
-                run_text_qa_turn(client_stage_a, store.data, history, ctx, "Was Rolling Sparks nerfed in the latest patch?")
-            )
+            fake_game_ctx = {
+                "contextBlock": "VERIFIED PUBLIC GAMING API DATA FOR ELDEN RING (AppID 1245620):\nLatest Steam News: Calibration 1.12.3 nerfed Rolling Sparks.",
+                "sources": ["Steam News"],
+            }
+            with patch("deck_assist.qa_pipeline.gather_free_live_context", return_value=fake_game_ctx) as fetch_a:
+                tip_a, _ = asyncio.run(
+                    run_text_qa_turn(client_stage_a, store.data, history, ctx, "Was Rolling Sparks nerfed in the latest patch?")
+                )
+            fetch_a.assert_called_once()
             self.assertEqual(len(client_stage_a.calls), 1)
-            self.assertTrue(client_stage_a.calls[0]["use_search"])
-            self.assertIsNone(client_stage_a.calls[0]["schema"])
+            self.assertIsNotNone(client_stage_a.calls[0]["schema"])
+            self.assertIn("LIVE PUBLIC API DATA ATTACHED", client_stage_a.calls[0]["sys_instr"])
+            self.assertIn("Calibration 1.12.3", client_stage_a.calls[0]["prompt"])
             self.assertTrue(tip_a["usedSearch"])
-            self.assertEqual(tip_a["searchSources"], ["Bandai Namco"])
+            self.assertEqual(tip_a["searchSources"], ["Steam News"])
 
-            # 4. Stage B escalation: ungrounded pass returns needsWebSearch=true -> 1 grounded retry
+            # 4. Stage B escalation: first pass sets needsWebSearch=true -> fetches Wikipedia -> re-runs with context
             client_stage_b = RecordingGeminiClient(
                 [
                     (json.dumps({"title": "Checking", "tip": "Let me verify live info.", "actionCue": "Hold on", "category": "General", "contextScope": "general", "needsScreen": False, "needsWebSearch": True}), {}),
-                    (
-                        json.dumps({"title": "GotY Winner", "tip": "Winner verified via web search.", "actionCue": "View summary", "category": "General", "contextScope": "general"}),
-                        {"grounding_chunks": [{"web": {"title": "The Game Awards", "uri": "https://thegameawards.com"}}]},
-                    ),
+                    (json.dumps({"title": "GotY Winner", "tip": "Astro Bot won Game of the Year at The Game Awards 2024.", "actionCue": "View summary", "category": "General", "contextScope": "general", "needsScreen": False}), {}),
                 ]
             )
-            tip_b, _ = asyncio.run(
-                run_text_qa_turn(client_stage_b, store.data, history, ctx, "Who won Best Indie Game?")
-            )
+            fake_wiki_ctx = {
+                "contextBlock": "VERIFIED PUBLIC OPEN-KNOWLEDGE API DATA:\nWikipedia — The Game Awards 2024: Astro Bot won Game of the Year.",
+                "sources": ["Wikipedia"],
+            }
+            with patch("deck_assist.qa_pipeline.gather_free_live_context", return_value=fake_wiki_ctx) as fetch_b:
+                tip_b, _ = asyncio.run(
+                    run_text_qa_turn(client_stage_b, store.data, history, ctx, "Who won Game of the Year at The Game Awards 2024?")
+                )
+            fetch_b.assert_called_once()
             self.assertEqual(len(client_stage_b.calls), 2)
-            self.assertFalse(client_stage_b.calls[0]["use_search"])
-            self.assertTrue(client_stage_b.calls[1]["use_search"])
+            self.assertIn("Astro Bot won Game of the Year", client_stage_b.calls[1]["prompt"])
             self.assertTrue(tip_b["usedSearch"])
-            self.assertEqual(tip_b["searchSources"], ["The Game Awards"])
+            self.assertEqual(tip_b["searchSources"], ["Wikipedia"])
 
-            # 5. Stage A Search 429 quota fallback -> falls back cleanly with searchNote
-            client_a_quota = RecordingGeminiClient(
-                [
-                    RuntimeError("HTTP 429 RESOURCE_EXHAUSTED: You exceeded your current quota"),
-                    (json.dumps({"title": "Patch Overview", "tip": "Rolling Sparks was adjusted in patch 1.12.3 based on prior notes.", "actionCue": "Test post-patch damage", "category": "Build", "contextScope": "game", "needsScreen": False}), {}),
-                ]
-            )
-            tip_a_q, _ = asyncio.run(
-                run_text_qa_turn(client_a_quota, store.data, history, ctx, "Was Rolling Sparks nerfed in the latest patch?")
-            )
-            self.assertEqual(len(client_a_quota.calls), 2)
-            self.assertTrue(client_a_quota.calls[0]["use_search"])
-            self.assertFalse(client_a_quota.calls[1]["use_search"])
-            self.assertFalse(tip_a_q["usedSearch"])
-            self.assertEqual(tip_a_q["searchNote"], SEARCH_QUOTA_FALLBACK_NOTE)
-
-            # 6a. Stage B Search 429 quota fallback with substantive first tip -> reuses first pass cleanly
-            client_b_quota_reuse = RecordingGeminiClient(
+            # 5a. Stage B empty context + substantive first tip -> retains first answer cleanly in 1 Gemini call
+            client_b_empty_keep = RecordingGeminiClient(
                 [
                     (json.dumps({"title": "Best Indie Game", "tip": "Balatro won Best Indie Game at The Game Awards 2024.", "actionCue": "Check TGA archive", "category": "General", "contextScope": "general", "needsScreen": False, "needsWebSearch": True}), {}),
-                    RuntimeError("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded"),
                 ]
             )
-            tip_b_reuse, _ = asyncio.run(
-                run_text_qa_turn(client_b_quota_reuse, store.data, history, ctx, "Who won Best Indie Game?")
-            )
-            self.assertEqual(len(client_b_quota_reuse.calls), 2)
-            self.assertFalse(tip_b_reuse["usedSearch"])
-            self.assertFalse(tip_b_reuse["needsWebSearch"])
-            self.assertIn("Balatro", tip_b_reuse["tip"])
-            self.assertEqual(tip_b_reuse["searchNote"], SEARCH_QUOTA_FALLBACK_NOTE)
+            with patch("deck_assist.qa_pipeline.gather_free_live_context", return_value={"contextBlock": "", "sources": []}):
+                tip_b_keep, _ = asyncio.run(
+                    run_text_qa_turn(client_b_empty_keep, store.data, history, ctx, "Who won Best Indie Game?")
+                )
+            self.assertEqual(len(client_b_empty_keep.calls), 1)
+            self.assertFalse(tip_b_keep["usedSearch"])
+            self.assertFalse(tip_b_keep["needsWebSearch"])
+            self.assertIn("Balatro", tip_b_keep["tip"])
 
-            # 6b. Stage B Search 429 quota fallback with stub first tip -> runs clean ungrounded retry
-            client_b_quota_stub = RecordingGeminiClient(
+            # 5b. Stage B empty context + stub first tip -> runs one clean non-search retry
+            client_b_empty_stub = RecordingGeminiClient(
                 [
                     (json.dumps({"title": "Checking", "tip": "Let me verify live info.", "actionCue": "Hold on", "category": "General", "contextScope": "general", "needsScreen": False, "needsWebSearch": True}), {}),
-                    RuntimeError("HTTP 429 RESOURCE_EXHAUSTED: quota exceeded"),
                     (json.dumps({"title": "Best Indie Game", "tip": "Balatro won Best Indie Game at The Game Awards 2024.", "actionCue": "Check TGA archive", "category": "General", "contextScope": "general", "needsScreen": False}), {}),
                 ]
             )
-            tip_b_stub, _ = asyncio.run(
-                run_text_qa_turn(client_b_quota_stub, store.data, history, ctx, "Who won Best Indie Game?")
-            )
-            self.assertEqual(len(client_b_quota_stub.calls), 3)
+            with patch("deck_assist.qa_pipeline.gather_free_live_context", return_value={"contextBlock": "", "sources": []}):
+                tip_b_stub, _ = asyncio.run(
+                    run_text_qa_turn(client_b_empty_stub, store.data, history, ctx, "Who won Best Indie Game?")
+                )
+            self.assertEqual(len(client_b_empty_stub.calls), 2)
             self.assertFalse(tip_b_stub["usedSearch"])
             self.assertIn("Balatro", tip_b_stub["tip"])
-            self.assertEqual(tip_b_stub["searchNote"], SEARCH_QUOTA_FALLBACK_NOTE)
         finally:
             tmpdir.cleanup()
 

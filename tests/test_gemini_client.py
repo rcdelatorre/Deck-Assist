@@ -104,15 +104,14 @@ class GeminiClientTests(unittest.TestCase):
         self.assertTrue(tip2["usedVision"])
         self.assertTrue(tip2["needsScreen"])
 
-    def test_sse_event_filters_thought_parts_and_collects_grounding(self):
-        payload = '{"candidates":[{"content":{"parts":[{"thought":true,"text":"internal reasoning"},{"text":"final answer"}]},"groundingMetadata":{"groundingChunks":[{"web":{"title":"ProtonDB","uri":"https://protondb.com"}}]}}],"usageMetadata":{"totalTokenCount":42}}'
+    def test_sse_event_filters_thought_parts(self):
+        payload = '{"candidates":[{"content":{"parts":[{"thought":true,"text":"internal reasoning"},{"text":"final answer"}]}}],"usageMetadata":{"totalTokenCount":42}}'
         lines = [payload]
         text_parts = []
         state = {}
         PooledHttpsTransport.flush_sse_event(lines, text_parts, state)
         self.assertEqual("".join(text_parts), "final answer")
         self.assertTrue(state.get("saw_candidate"))
-        self.assertEqual(len(state.get("grounding_chunks", [])), 1)
 
     def test_search_grounding_instruction_and_normalize_tip(self):
         off_instr = build_system_instruction(
@@ -121,7 +120,7 @@ class GeminiClientTests(unittest.TestCase):
             scene_context="",
             is_game=True,
             allow_search_retry=True,
-            use_search=False,
+            has_live_context=False,
         )
         self.assertNotIn("needsWebSearch", off_instr)
 
@@ -131,10 +130,9 @@ class GeminiClientTests(unittest.TestCase):
             scene_context="",
             is_game=True,
             allow_search_retry=False,
-            use_search=True,
+            has_live_context=True,
         )
-        self.assertIn("GOOGLE SEARCH GROUNDING ACTIVE", grounded_instr)
-        self.assertIn("GROUNDED JSON FORMAT", grounded_instr)
+        self.assertIn("LIVE PUBLIC API DATA ATTACHED", grounded_instr)
 
         tip = normalize_tip(
             'Here you go: {"title":"Verified Patch","tip":"Stamina cost reduced.","actionCue":"Update now","category":"Combat","contextScope":"game"}',
@@ -142,7 +140,7 @@ class GeminiClientTests(unittest.TestCase):
             is_game=True,
             used_vision=False,
             used_search=True,
-            grounding_chunks=[{"web": {"title": "Steam News", "uri": "https://store.steampowered.com"}}],
+            search_sources=["Steam News"],
         )
         self.assertTrue(tip["usedSearch"])
         self.assertEqual(tip["searchSources"], ["Steam News"])

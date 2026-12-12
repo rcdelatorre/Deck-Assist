@@ -297,14 +297,14 @@ export function PreferencesGuideModal({
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
                 <span style={{ fontWeight: 600, fontSize: 12.5, color: focusedKey === "search-0" ? "#FFFFFF" : "#F8FAFC" }}>
-                  Auto-Search Only When Live Web Info Is Needed
+                  Auto-Lookup Only When Live Web Info Is Needed
                 </span>
                 <span style={{ fontSize: 10.5, fontWeight: 600, color: searchEnabled ? "#7DD3FC" : "#94A3B8" }}>
                   {searchEnabled ? "On" : "Off"}
                 </span>
               </div>
               <div style={{ fontSize: 11, fontWeight: 400, color: focusedKey === "search-0" ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
-                To keep normal gameplay questions fast and avoid unnecessary search quota usage, Deck Assist answers directly first. Only when your question needs recent patches, live events, server status, compatibility updates, or real-time facts does it ground the answer with Google Search.
+                To keep normal gameplay questions fast, Deck Assist answers directly by default. Only when your question needs recent patches, prices, ProtonDB compatibility, or live/real-world facts does it pull fresh context from 100% free public Steam, ProtonDB, Wikipedia, and tech APIs.
               </div>
             </GuideCardButton>
           </Focusable>

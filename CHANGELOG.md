@@ -11,6 +11,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.5] - 2026-12-12
+
+### Added
+- **100% Free Zero-Key Public Web & Gaming API Grounding (`live_gaming_apis.py`, `open_web_apis.py`, `search_grounding.py`)**:
+  - Replaced paid Google Search Grounding completely with modular, zero-dependency Python 3.11 stdlib lookup modules for **Steam Store Search & App Details** (price, discount, release date, Metacritic), **Steam Official News / Patch Notes**, **Steam Concurrent Player Counts**, **ProtonDB Compatibility Summaries**, **Wikipedia Action Search + REST Summaries** (`en.wikipedia.org`), and conditional **Hacker News Algolia Tech/SteamOS Stories** (`hn.algolia.com`).
+  - Enforced strict HTTPS host allowlists, `2.4s` request timeouts, `256KB` response size caps, HTML/BBCode/URL sanitization, and bounded 5-minute TTL caches across both backend and web simulator (`server/liveGamingApis.ts`, `server/openWebApis.ts`, `server/liveSearchPipeline.ts`).
+  - Added automated unit tests (`tests/test_live_gaming_apis.py`, `tests/test_open_web_apis.py`) covering routing, sanitization, host allowlists, caching, Stage-A pre-fetch, and Stage-B escalation.
+
+### Changed
+- **Single-Call Stage-A Pre-Fetch & Strict Schema Enforcement (`qa_pipeline.py`, `gemini_client.py`, `server/geminiRunner.ts`)**:
+  - Removed `google_search` tool declarations and search quota/fallback workarounds so every Gemini call runs cleanly on free-tier API keys with strict `responseSchema` JSON enforcement and zero wasted retries.
+  - Stage A now pre-fetches verified Steam/ProtonDB/Wikipedia/Hacker News context before calling Gemini once, while Stage B (`needsWebSearch`) escalates smoothly for subtle real-world or non-obvious queries.
+
+---
+
 ## [1.0.4] - 2026-12-12
 
 ### Added
