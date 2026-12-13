@@ -3,6 +3,7 @@
 __all__ = [
     "audio_dsp",
     "config_loader",
+    "entity_extraction",
     "gemini_client",
     "http_pool",
     "live_gaming_apis",
@@ -10,6 +11,7 @@ __all__ = [
     "native_capture",
     "open_web_apis",
     "prompting",
+    "public_http",
     "qa_pipeline",
     "qr_encoder",
     "screen_vision",

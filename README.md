@@ -142,7 +142,7 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 | Setting | Options / Range | What It Does |
 | --- | --- | --- |
 | **Mic Sensitivity** | `0% – 100%` (Default: `68%`) | Adjusts the noise gate threshold and soft-voice boost. Raise if you play in a quiet room and speak softly; lower if fan or room noise triggers false speech detection. |
-| **Assistant Style** | **Concise HUD** / **Tactical** / **Lore & Secrets** | Controls answer length and focus—from 3-second HUD callouts to combat timings or deep world lore. Default: `concise`. |
+| **Assistant Style** | **Concise HUD** / **Tactical** / **Step-by-Step** / **Build & Numbers** / **Beginner Coach** / **Deck & Controls** / **Lore & Secrets** | Controls answer structure and focus—from 3-second HUD callouts, numbered checklists, and stat math to beginner-friendly coaching, handheld Deck controls, or world lore. Default: `concise`. |
 | **Spoiler Guard** | **Strict** / **Balanced** / **Full Walkthrough** | Controls whether late-game boss names, story twists, and endings can be mentioned. Default: `full`. |
 | **Screen Vision Context** | **On** / **Off** (Default: `On`) | Allows smart on-demand screen peeks only when your question needs visual context (HUD icons, menus, puzzles, unnamed enemies). |
 | **Smart Web Search** | **On** / **Off** (Default: `On`) | Enables two-stage live lookups via free public **Steam, ProtonDB, Wikipedia, and Hacker News** JSON APIs only when your question needs patches, prices, compatibility, or real-world facts. Disable for zero extra lookup overhead. |
@@ -211,13 +211,13 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
   - `src/utils/` (`audio.ts`, `qamScroll.ts`, `steamClient.ts`) — PCM/WAV encoding, smart QAM scroll clamping, and Steam client context extraction.
 - **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules driven by shared `gemini_config.json`:
   - `gemini_client.py`, `http_pool.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` header), RFC 6455 Live WebSocket client & hedged model failover.
-  - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py`, `live_gaming_apis.py`, `open_web_apis.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, smart live-intent gating, zero-key Steam/ProtonDB/Wikipedia/Hacker News live JSON enrichment, typed `VoiceState` state machine, and native subprocess PCM capture.
+  - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py`, `entity_extraction.py`, `public_http.py`, `live_gaming_apis.py`, `open_web_apis.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, smart live-intent gating, sequel-aware entity extraction & relevance scoring, thread-safe public HTTP/TTL cache & zero-key Steam/ProtonDB/Wikipedia/Hacker News live JSON enrichment, typed `VoiceState` state machine, and native subprocess PCM capture.
   - `settings_store.py` — Atomic `0600` local settings persistence, key masking, and bounded conversation history.
   - `steam_context.py` — Steam library VDF/ACF, non-Steam `shortcuts.vdf`, `/proc` process detection, and `/sys` hardware telemetry.
   - `screen_vision.py` — 4-tier compositor capture (`kmsgrab`, PipeWire GStreamer, Wayland `grim`, X11), black-frame rejection, and visual-intent gating.
   - `audio_dsp.py` — PCM16 WAV framing, silence trimming, speech gate, gain scaling, and PipeWire/Pulse environment resolution.
   - `wifi_key_server.py` & `qr_encoder.py` — Ephemeral PIN-locked LAN key receiver and pure-Python ISO/IEC 18004 QR generator.
-- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_gemini_client.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
+- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_entity_extraction.py`, `test_gemini_client.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
 
 ---
 

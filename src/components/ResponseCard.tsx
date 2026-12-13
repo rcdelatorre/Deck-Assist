@@ -1,6 +1,7 @@
 import React from "react";
 import { Focusable } from "@decky/ui";
 import type { ActiveGameInfo, TipData, VoiceState } from "../types";
+import { formatTipBlocks } from "../utils/tipFormatting";
 import { GeminiStarSvg } from "./Icons";
 
 export interface ResponseCardProps {
@@ -312,7 +313,44 @@ export function ResponseCard({
               </div>
             )}
 
-            <div style={{ fontSize: 12.5, lineHeight: 1.52, color: "#F1F5F9" }}>{responseTip.tip}</div>
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+                fontSize: 12.5,
+                lineHeight: 1.52,
+                color: "#F1F5F9",
+              }}
+            >
+              {formatTipBlocks(responseTip.tip).map((block, idx) =>
+                block.kind === "step" ? (
+                  <div key={idx} style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
+                    <span
+                      style={{
+                        color: "#7DD3FC",
+                        fontWeight: 600,
+                        minWidth: 17,
+                        flexShrink: 0,
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      {block.marker}
+                    </span>
+                    <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{block.text}</span>
+                  </div>
+                ) : block.kind === "bullet" ? (
+                  <div key={idx} style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
+                    <span style={{ color: "#7DD3FC", fontWeight: 700, flexShrink: 0 }}>•</span>
+                    <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{block.text}</span>
+                  </div>
+                ) : (
+                  <div key={idx} style={{ overflowWrap: "anywhere" }}>
+                    {block.text}
+                  </div>
+                )
+              )}
+            </div>
 
             {Array.isArray(responseTip.searchSources) && responseTip.searchSources.length > 0 && (
               <div style={{ fontSize: 10, lineHeight: 1.4, color: "#94A3B8" }}>

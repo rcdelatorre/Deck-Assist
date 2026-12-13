@@ -59,6 +59,13 @@ class SearchGroundingTests(unittest.TestCase):
             "Is Cyberpunk 2077 on sale on Steam right now?",
             "Google this boss spawn rate in 2026",
             "What is the current meta build this month?",
+            "What is the Dota 2 current meta tier list?",
+            "What is the best build right now?",
+            "what is the latest patch for dota 2 game",
+            "tell me about attack on titan 3 game",
+            "when did attack on titan 3 release?",
+            "who developed attack on titan 3?",
+            "is attack on titan 3 official or fan made?",
         ]
         for q in positives:
             self.assertTrue(should_use_web_search(q, is_game=True, search_enabled=True), msg=f"Expected True: {q}")
@@ -97,6 +104,7 @@ class SearchGroundingTests(unittest.TestCase):
             "How do I parry Margit?",
             "What does Scarlet Rot do?",
             "Where is the Moonlight Greatsword in Ranni's quest?",
+            "Tell me about Malenia",
         ]
         for q in normal:
             self.assertFalse(should_use_web_search(q, is_game=True, search_enabled=True), msg=f"Expected False: {q}")
@@ -139,6 +147,7 @@ class SearchGroundingTests(unittest.TestCase):
             self.assertEqual(len(client_off.calls), 1)
             self.assertNotIn("needsWebSearch", client_off.calls[0]["schema"]["properties"])
             self.assertNotIn("SMART WEB SEARCH", client_off.calls[0]["sys_instr"])
+            self.assertIn("Current Date (UTC):", client_off.calls[0]["sys_instr"])
 
             # 2. Normal gameplay with Toggle ON: 1 ungrounded call with needsWebSearch available
             store.apply_update({"search_grounding_enabled": True})
@@ -153,6 +162,7 @@ class SearchGroundingTests(unittest.TestCase):
             self.assertEqual(len(client_norm.calls), 1)
             self.assertFalse(tip_norm["usedSearch"])
             self.assertIn("needsWebSearch", client_norm.calls[0]["schema"]["properties"])
+            self.assertIn("Current Date (UTC):", client_norm.calls[0]["sys_instr"])
 
             # 3. Stage A trigger: pre-fetches free APIs first -> single schema-enforced Gemini call
             client_stage_a = RecordingGeminiClient(
@@ -193,10 +203,36 @@ class SearchGroundingTests(unittest.TestCase):
                     run_text_qa_turn(client_stage_b, store.data, history, ctx, "Who won Game of the Year at The Game Awards 2024?")
                 )
             fetch_b.assert_called_once()
+            self.assertEqual(fetch_b.call_args.kwargs.get("prefer_game_news"), True)
             self.assertEqual(len(client_stage_b.calls), 2)
             self.assertIn("Astro Bot won Game of the Year", client_stage_b.calls[1]["prompt"])
             self.assertTrue(tip_b["usedSearch"])
             self.assertEqual(tip_b["searchSources"], ["Wikipedia"])
+
+            # 4b. Stage B in-game recipe/patch escalation forwards prefer_game_news=True
+            stardew_ctx = {"title": "Stardew Valley", "appid": 413150, "is_game": True}
+            client_stardew = RecordingGeminiClient(
+                [
+                    (json.dumps({"title": "Checking", "tip": "Let me verify live info.", "actionCue": "Hold on", "category": "Build", "contextScope": "game", "needsScreen": False, "needsWebSearch": True}), {}),
+                    (json.dumps({"title": "Update 1.6 Recipe", "tip": "Stardew Valley 1.6 is live; check exact recipe in crafting tab.", "actionCue": "Open crafting menu", "category": "Build", "contextScope": "game", "needsScreen": False}), {}),
+                ]
+            )
+            with patch(
+                "deck_assist.qa_pipeline.gather_free_live_context",
+                return_value={"contextBlock": "VERIFIED STEAM NEWS: Update 1.6.15 released.", "sources": ["Steam News"]},
+            ) as fetch_stardew:
+                tip_stardew, _ = asyncio.run(
+                    run_text_qa_turn(client_stardew, store.data, history, stardew_ctx, "How do I craft a Dehydrator?")
+                )
+            fetch_stardew.assert_called_once_with(
+                "How do I craft a Dehydrator?",
+                "Stardew Valley",
+                413150,
+                True,
+                prefer_game_news=True,
+            )
+            self.assertTrue(tip_stardew["usedSearch"])
+            self.assertEqual(tip_stardew["searchSources"], ["Steam News"])
 
             # 5a. Stage B empty context + substantive first tip -> retains first answer cleanly in 1 Gemini call
             client_b_empty_keep = RecordingGeminiClient(

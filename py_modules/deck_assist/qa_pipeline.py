@@ -183,6 +183,7 @@ async def run_text_qa_turn(
     question_prefix: str = "Spoken player question",
     allow_search_retry: bool = True,
     force_search: bool = False,
+    prefer_game_news: bool = False,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Execute text-based Q&A against Gemini with vision gating and two-stage Search grounding."""
@@ -261,27 +262,29 @@ async def run_text_qa_turn(
             search_sources=sources,
         )
 
-    async def _fetch_live_context() -> Dict[str, Any]:
+    async def _fetch_live_context(escalate_game_news: bool = False) -> Dict[str, Any]:
         if on_status is not None:
             on_status("Checking Steam, ProtonDB & public web APIs...")
         active_app_id = int(ctx.get("appid") or ctx.get("appId") or 0)
+        kwargs = {"prefer_game_news": True} if escalate_game_news else {}
         return await asyncio.to_thread(
             gather_free_live_context,
             question_text,
             resolved_title,
             active_app_id,
             is_game,
+            **kwargs,
         )
 
     if stage_a_search:
-        live_ctx = await _fetch_live_context()
+        live_ctx = await _fetch_live_context(escalate_game_news=bool(prefer_game_news and is_game))
         tip_data = await _run_pass(allow_retry_flag=False, live_ctx=live_ctx)
     else:
         tip_data = await _run_pass(allow_retry_flag=can_retry_search)
         if can_retry_screen and tip_data.get("needsScreen"):
             return (tip_data, True)
         if can_retry_search and tip_data.get("needsWebSearch"):
-            live_ctx = await _fetch_live_context()
+            live_ctx = await _fetch_live_context(escalate_game_news=is_game)
             if str(live_ctx.get("contextBlock") or "").strip():
                 tip_data = await _run_pass(allow_retry_flag=False, live_ctx=live_ctx)
             elif is_search_stub_tip(str(tip_data.get("tip") or "")):

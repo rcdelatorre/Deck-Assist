@@ -1,90 +1,41 @@
 """Zero-dependency open-web public JSON lookups (Wikipedia Search/Summary & Hacker News Algolia)."""
 
 from concurrent.futures import ThreadPoolExecutor
-import html
-import json
 import re
-import ssl
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
+
+from .entity_extraction import extract_candidate_titles, is_wikipedia_title_relevant
+from .public_http import TtlCache, clean_markup_snippet, collect_futures_with_deadline, fetch_allowlisted_json
 
 ALLOWED_HOSTS = frozenset({
     "en.wikipedia.org",
     "hn.algolia.com",
 })
 
-_CACHE_TTL_SEC = 300.0
-_CACHE_MAX_ENTRIES = 64
 _HTTP_TIMEOUT_SEC = 2.4
-_MAX_RESPONSE_BYTES = 256 * 1024
 
-_USER_AGENT = "DeckAssist/1.0 (+https://github.com/rcdelatorre/Deck-Assist)"
-_SSL_CTX = ssl.create_default_context()
-
-_HTML_TAG_RE = re.compile(r"<[^>]{1,200}>")
-_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _HN_TOPIC_RE = re.compile(
     r"\b(?:steamos|steam\s*deck|valve|linux|proton|vulkan|mesa|amd|gpu|kernel|driver|ai|llm|gemini|open[\s-]?source|firmware|bios|wayland|gamescope)\b",
     re.IGNORECASE,
 )
 _FILLER_PREFIX_RE = re.compile(
-    r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+|tell\s+me\s+|look\s+up\s+|search\s+(?:online\s+)?for\s+|check\s+(?:online\s+)?(?:for\s+)?)+",
+    r"^(?:please\s+|can\s+you\s+|could\s+you\s+|hey\s+|tell\s+me\s+(?:about\s+)?|info(?:rmation)?\s+(?:on|about)\s+|look\s+up\s+|search\s+(?:online\s+)?for\s+|check\s+(?:online\s+)?(?:for\s+)?)+",
     re.IGNORECASE,
 )
 
-
-class _TtlCache:
-    """Bounded in-memory TTL cache for open-web lookups."""
-
-    def __init__(self, ttl_sec: float = _CACHE_TTL_SEC, max_entries: int = _CACHE_MAX_ENTRIES):
-        self._ttl = ttl_sec
-        self._max = max_entries
-        self._store: Dict[str, Tuple[float, Any]] = {}
-
-    def get(self, key: str) -> Optional[Any]:
-        entry = self._store.get(key)
-        if entry is None:
-            return None
-        expires_at, value = entry
-        if expires_at <= time.monotonic():
-            self._store.pop(key, None)
-            return None
-        return value
-
-    def set(self, key: str, value: Any) -> None:
-        now = time.monotonic()
-        if len(self._store) >= self._max:
-            expired = [k for k, (exp, _) in self._store.items() if exp <= now]
-            for k in expired:
-                self._store.pop(k, None)
-            if len(self._store) >= self._max:
-                oldest = next(iter(self._store), None)
-                if oldest is not None:
-                    self._store.pop(oldest, None)
-        self._store[key] = (now + self._ttl, value)
-
-
-_CACHE = _TtlCache()
+_CACHE = TtlCache()
 _EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="open-web-api")
 
 
 def clear_open_web_cache() -> None:
     """Clear in-memory open-web API cache (for deterministic unit tests)."""
-    _CACHE._store.clear()
+    _CACHE.clear()
 
 
 def clean_web_snippet(raw: str, max_len: int = 320) -> str:
     """Strip HTML markup and external URLs into compact single-line text."""
-    txt = html.unescape(str(raw or ""))
-    txt = _HTML_TAG_RE.sub(" ", txt)
-    txt = _URL_RE.sub("", txt)
-    txt = " ".join(txt.split()).strip()
-    if len(txt) > max_len:
-        return txt[: max_len - 1].rstrip() + "…"
-    return txt
+    return clean_markup_snippet(raw, max_len=max_len, strip_bbcode=False)
 
 
 def build_open_web_query(question: str, game_title: str = "", is_game: bool = True) -> str:
@@ -110,45 +61,26 @@ def should_query_hn(question: str) -> bool:
 
 def _fetch_json_sync(url: str, timeout_sec: float = _HTTP_TIMEOUT_SEC) -> Optional[Any]:
     """Perform a bounded HTTPS GET against allowlisted public open-knowledge hosts."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.netloc.lower() not in ALLOWED_HOSTS:
-        return None
-    cached = _CACHE.get(url)
-    if cached is not None:
-        return cached
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": _USER_AGENT,
-            "Accept": "application/json",
-        },
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec, context=_SSL_CTX) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return None
-            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_RESPONSE_BYTES:
-                return None
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            _CACHE.set(url, data)
-            return data
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
-        return None
+    return fetch_allowlisted_json(url, ALLOWED_HOSTS, _CACHE, timeout_sec=timeout_sec)
 
 
-def fetch_wikipedia_summary(query: str, fetch_fn=_fetch_json_sync) -> Optional[str]:
-    """Search English Wikipedia and return a concise factual lead extract for the top match."""
+def fetch_wikipedia_summary(
+    query: str,
+    fetch_fn=_fetch_json_sync,
+    question: str = "",
+    extra_candidates: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Search English Wikipedia and return a concise factual, relevance-checked lead extract."""
     clean_q = " ".join(str(query or "").split())[:120]
     if len(clean_q) < 2:
         return None
+    ref_q = question or clean_q
     search_qs = urllib.parse.urlencode(
         {
             "action": "query",
             "generator": "search",
             "gsrsearch": clean_q,
-            "gsrlimit": "2",
+            "gsrlimit": "4",
             "prop": "extracts|description",
             "exintro": "1",
             "explaintext": "1",
@@ -169,11 +101,14 @@ def fetch_wikipedia_summary(query: str, fetch_fn=_fetch_json_sync) -> Optional[s
         )
         for page in ranked:
             extract = clean_web_snippet(str(page.get("extract") or ""), 900)
-            if extract:
-                title_out = clean_web_snippet(str(page.get("title") or ""), 80)
-                desc = clean_web_snippet(str(page.get("description") or ""), 80)
-                header = f"{title_out} ({desc})" if desc else title_out
-                return f"Wikipedia — {header}: {extract}"
+            if not extract:
+                continue
+            title_out = clean_web_snippet(str(page.get("title") or ""), 80)
+            desc = clean_web_snippet(str(page.get("description") or ""), 80)
+            if not is_wikipedia_title_relevant(ref_q, title_out, desc, extract, extra_candidates):
+                continue
+            header = f"{title_out} ({desc})" if desc else title_out
+            return f"Wikipedia — {header}: {extract}"
 
     hits = query_obj.get("search") if isinstance(query_obj, dict) else None
     if not isinstance(hits, list) or not hits:
@@ -189,12 +124,14 @@ def fetch_wikipedia_summary(query: str, fetch_fn=_fetch_json_sync) -> Optional[s
         desc = clean_web_snippet(str(summary_data.get("description") or ""), 80)
         extract = clean_web_snippet(str(summary_data.get("extract") or ""), 900)
         title_out = clean_web_snippet(str(summary_data.get("title") or page_title), 80)
-        header = f"{title_out} ({desc})" if desc else title_out
-        if extract:
+        if extract and is_wikipedia_title_relevant(ref_q, title_out, desc, extract, extra_candidates):
+            header = f"{title_out} ({desc})" if desc else title_out
             return f"Wikipedia — {header}: {extract}"
 
     snippet = clean_web_snippet(str(top.get("snippet") or ""), 280)
-    return f"Wikipedia — {clean_web_snippet(page_title, 80)}: {snippet}" if snippet else None
+    if snippet and is_wikipedia_title_relevant(ref_q, page_title, "", snippet, extra_candidates):
+        return f"Wikipedia — {clean_web_snippet(page_title, 80)}: {snippet}"
+    return None
 
 
 def fetch_hn_stories(query: str, fetch_fn=_fetch_json_sync) -> Optional[str]:
@@ -232,21 +169,17 @@ def fetch_open_web_context(
     if not query:
         return {"contextBlock": "", "sources": []}
 
-    tasks = [("Wikipedia", _EXECUTOR.submit(fetch_wikipedia_summary, query, fetch_fn))]
+    candidates, _ = extract_candidate_titles(question, game_title, is_game)
+    tasks = [("Wikipedia", _EXECUTOR.submit(fetch_wikipedia_summary, query, fetch_fn, question, candidates))]
     if should_query_hn(question):
         tasks.append(("Hacker News", _EXECUTOR.submit(fetch_hn_stories, query, fetch_fn)))
 
     sections: List[str] = []
     sources: List[str] = []
-    for label, fut in tasks:
-        try:
-            res = fut.result(timeout=_HTTP_TIMEOUT_SEC + 0.4)
-        except Exception:
-            res = None
-        if res:
-            sections.append(res)
-            if label not in sources:
-                sources.append(label)
+    for label, res in collect_futures_with_deadline(tasks, _HTTP_TIMEOUT_SEC + 0.4):
+        sections.append(res)
+        if label not in sources:
+            sources.append(label)
 
     if not sections:
         return {"contextBlock": "", "sources": []}

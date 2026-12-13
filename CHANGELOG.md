@@ -11,6 +11,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.6] - 2026-12-13
+
+### Added
+- **Four New Assistant Styles (`step_by_step`, `theorycraft`, `beginner`, `deck_tuner`)**:
+  - Added **Step-by-Step** (numbered `1 → 2 → 3` quest/puzzle/menu sequences), **Build & Numbers** (stat breakpoints, scaling math, and loadout trade-offs), **Beginner Coach** (plain-language jargon-free guidance), and **Deck & Controls** (Steam Deck button/gyro binds and FPS/TDP/Proton tips) across both backend prompt rules and the QAM/Guide UI.
+- **Modular Entity Extraction, Sequel Disambiguation & Cross-Source Scoring (`entity_extraction.py`, `server/entityExtraction.ts`)**:
+  - Case-insensitive STT-friendly title extraction preserving sequel digits (`2`, `3`), Roman numerals (`II`–`X`), and title connectors while stripping trailing/leading conversational filler (`"game"`, `"patch"`, `"tell me about"`).
+  - Scored Steam Store app disambiguation (`score_steam_store_candidate`) that matches exact sequel numbers and demotes demos, DLCs, soundtracks, and mismatched sequels.
+  - Wikipedia title/description/extract relevance verification (`is_wikipedia_title_relevant`) that rejects unrelated fallback articles, anime/TV season pages on video-game queries, and wrong-sequel hits.
+  - Automated unit suites (`tests/test_entity_extraction.py`, `tests/entityExtraction.test.ts`).
+
+### Changed
+- **Patch-Ranked Steam News & Rich Steam Store Metadata (`live_gaming_apis.py`, `server/liveGamingApis.ts`)**:
+  - Upgraded `fetch_steam_news` to inspect `count=12` official `steam_community_announcements`, rank `patchnotes`-tagged and versioned patch announcements ahead of event/lore blogs, strip `{STEAM_CLAN_*}` image macros, retain up to `550` characters on the top patch item (`maxlength=1000`), and return up to 3 chronological items.
+  - Expanded Steam `appdetails` retrieval to include `developers`, `publishers`, `genres`, `release_date`, `price_overview`, `metacritic`, and `short_description`.
+- **Proactive Patch-Drift Detection, UTC Date Awareness & Cross-Source Escalation (`search_grounding.py`, `prompting.py`, `qa_pipeline.py`, `public_http.py`, `voice_session.py`, `server/liveSearchPipeline.ts`, `server/publicHttp.ts`)**:
+  - Added always-on `Current Date (UTC): YYYY-MM-DD` grounding on Pass 1 so Gemini can detect post-cutoff drift proactively on items, crafting recipes, stats, and meta/tier lists while leaving timeless controls and lore lookup-free.
+  - Extended Stage-A live search detection for past-tense releases (`"when did ... release"`), general game overviews (`"tell me about ... game"`), developer/publisher credits, official-vs-fan-made checks, and `"tier list"` / `"current meta"` / `"best build right now"` queries.
+  - Routed overview queries across **Steam Store + Wikipedia** and Stage-B in-game `needsWebSearch` escalations across **Steam News + Wikipedia** in parallel (skipping active-game Steam News on non-game trivia), and instructed Gemini to disclose honestly when a newer patch exists without specific recipe details.
+  - Added query-aware paragraph windowing (`maxlength=4000`) & feed recency headers in Steam News, stale-while-revalidate + negative caching, shared-deadline parallel lookup guards, and speculative active-game cache pre-warming on voice capture start.
+
+---
+
 ## [1.0.5] - 2026-12-12
 
 ### Added

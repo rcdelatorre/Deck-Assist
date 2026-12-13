@@ -90,6 +90,33 @@ class GeminiClientTests(unittest.TestCase):
         )
         self.assertIn("SCREEN VISION OFF", disabled_vision)
 
+        expected_markers = {
+            "step_by_step": "STEP-BY-STEP STYLE",
+            "theorycraft": "BUILD & NUMBERS STYLE",
+            "beginner": "BEGINNER COACH STYLE",
+            "deck_tuner": "DECK & CONTROLS STYLE",
+            "lore": "LORE & SECRETS STYLE",
+            "invalid_style": "CONCISE HUD STYLE",
+        }
+        for style_key, marker in expected_markers.items():
+            styled_instr = build_system_instruction(
+                settings={
+                    "screen_vision_enabled": False,
+                    "account_profile": {
+                        "gamer_tag": "DeckPlayer",
+                        "spoiler_policy": "balanced",
+                        "assistant_style": style_key,
+                        "custom_context": "",
+                    },
+                },
+                game_title="Elden Ring",
+                scene_context="",
+                is_game=True,
+                has_vision=False,
+                allow_screen_retry=False,
+            )
+            self.assertIn(marker, styled_instr)
+
     def test_normalize_tip_handles_fences_and_fallback(self):
         fenced = '```json\n{"title":"Dodge Timing","tip":"Roll into the sweep.","actionCue":"Watch elbow raise","category":"Combat","contextScope":"game","needsScreen":false}\n```'
         tip = normalize_tip(fenced, "Elden Ring", is_game=True, used_vision=False)

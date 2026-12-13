@@ -46,6 +46,19 @@ class OpenWebApisTests(unittest.TestCase):
         def fake_fetch(url: str):
             seen_urls.append(url)
             if "en.wikipedia.org/w/api.php" in url:
+                if "SteamOS" in url or "Vulkan" in url:
+                    return {
+                        "query": {
+                            "pages": {
+                                "40001": {
+                                    "index": 1,
+                                    "title": "SteamOS",
+                                    "description": "Linux distribution developed by Valve",
+                                    "extract": "SteamOS is an Arch Linux-based operating system using Mesa and Vulkan drivers on Steam Deck.",
+                                }
+                            }
+                        }
+                    }
                 return {
                     "query": {
                         "pages": {
@@ -103,6 +116,31 @@ class OpenWebApisTests(unittest.TestCase):
         self.assertEqual(tech_ctx["sources"], ["Wikipedia", "Hacker News"])
         self.assertIn("Hacker News Tech Discussions", tech_ctx["contextBlock"])
 
+        def fake_reject_fetch(url: str):
+            if "en.wikipedia.org/w/api.php" in url:
+                return {
+                    "query": {
+                        "pages": {
+                            "999": {
+                                "index": 1,
+                                "title": "Attack on Titan season 3",
+                                "description": "Season of anime television series",
+                                "extract": "The third season aired in 2018.",
+                            }
+                        }
+                    }
+                }
+            return None
+
+        self.assertIsNone(
+            fetch_wikipedia_summary(
+                "attack on titan 3 game",
+                fetch_fn=fake_reject_fetch,
+                question="tell me about attack on titan 3 game",
+                extra_candidates=["attack on titan 3"],
+            )
+        )
+
     def test_gather_free_live_context_prefers_gaming_apis_then_open_web(self):
         with (
             patch(
@@ -116,12 +154,54 @@ class OpenWebApisTests(unittest.TestCase):
         ):
             res_game = gather_free_live_context("How much does Elden Ring cost on Steam?", "Elden Ring", 1245620, True)
             self.assertEqual(res_game["sources"], ["Steam Store"])
+            self.assertIn("Current UTC Date:", res_game["contextBlock"])
             gaming_mock.assert_called_once()
             web_mock.assert_not_called()
 
             gaming_mock.reset_mock()
+            res_overview = gather_free_live_context("tell me about Elden Ring game", "Elden Ring", 1245620, True)
+            self.assertEqual(res_overview["sources"], ["Steam Store", "Wikipedia"])
+            self.assertIn("Current UTC Date:", res_overview["contextBlock"])
+            gaming_mock.assert_called_once()
+            web_mock.assert_called_once()
+
+            gaming_mock.reset_mock()
+            web_mock.reset_mock()
             res_web = gather_free_live_context("Who won Game of the Year 2024?", "SteamOS Home", 0, False)
             self.assertEqual(res_web["sources"], ["Wikipedia"])
+            gaming_mock.assert_not_called()
+            web_mock.assert_called_once()
+
+            gaming_mock.reset_mock()
+            web_mock.reset_mock()
+            gaming_mock.return_value = {"contextBlock": "VERIFIED STEAM NEWS: 1.6.15 live", "sources": ["Steam News"]}
+            res_escalated_game = gather_free_live_context(
+                "How do I craft a Dehydrator?",
+                "Stardew Valley",
+                413150,
+                True,
+                prefer_game_news=True,
+            )
+            self.assertEqual(res_escalated_game["sources"], ["Steam News", "Wikipedia"])
+            gaming_mock.assert_called_once_with(
+                "How do I craft a Dehydrator?",
+                game_title="Stardew Valley",
+                active_app_id=413150,
+                is_game=True,
+                force_news=True,
+            )
+            web_mock.assert_called_once()
+
+            gaming_mock.reset_mock()
+            web_mock.reset_mock()
+            res_trivia_in_game = gather_free_live_context(
+                "Who won Game of the Year 2024?",
+                "Elden Ring",
+                1245620,
+                True,
+                prefer_game_news=True,
+            )
+            self.assertEqual(res_trivia_in_game["sources"], ["Wikipedia"])
             gaming_mock.assert_not_called()
             web_mock.assert_called_once()
 

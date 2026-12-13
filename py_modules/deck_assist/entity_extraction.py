@@ -1,0 +1,306 @@
+"""Entity extraction, sequel-aware Steam candidate scoring, and Wikipedia relevance verification."""
+
+import re
+from typing import Dict, List, Optional, Tuple
+
+_ROMAN_TO_ARABIC: Dict[str, str] = {
+    "ii": "2",
+    "iii": "3",
+    "iv": "4",
+    "v": "5",
+    "vi": "6",
+    "vii": "7",
+    "viii": "8",
+    "ix": "9",
+    "x": "10",
+}
+
+_CONNECTORS = frozenset({"on", "of", "the", "in", "to", "and", "or", "a", "an", "for", "with", "at", "by", "vs"})
+
+_QUERY_STOPWORDS = frozenset({
+    "what", "when", "where", "who", "why", "how", "is", "are", "was", "were", "did", "does", "do",
+    "can", "could", "would", "should", "will", "check", "tell", "me", "give", "show", "find",
+    "look", "up", "search", "please", "hey", "info", "information", "about", "regarding",
+    "latest", "newest", "most", "recent", "recently", "current", "currently", "today", "now",
+    "right", "this", "that", "there", "here", "real", "official", "fan", "made", "fanmade",
+    "protondb", "rating", "verified", "playable",
+    "compatible", "compatibility", "patch", "patches", "notes", "update", "updates", "updated",
+    "hotfix", "changelog", "nerf", "nerfed", "buff", "buffed", "rework", "price", "cost", "much",
+    "sale", "discount", "release", "released", "date", "launch", "launched", "drop", "dropped",
+    "coming", "come", "out", "yet", "player", "players", "count", "online", "concurrent",
+    "active", "charts", "status", "server", "servers", "down", "maintenance", "outage",
+    "review", "reviews", "metacritic", "score", "developer", "developed", "publisher", "published",
+    "meta", "tier", "list", "loadout", "loadouts",
+    "game", "games", "video", "pc", "title", "edition", "series", "franchise",
+})
+
+_NON_SEQUEL_WORDS = frozenset({"season", "episode", "chapter", "part", "act", "patch", "update", "steamos", "ios", "windows"})
+
+_TAIL_CUT_RE = re.compile(
+    r"\s+(?:on\s+steam(?:\s+deck)?|on\s+(?:the\s+)?(?:steam\s*)?deck|patch(?:\s*notes?)?|update(?:\s*notes?)?|hotfix(?:es)?|changelog|release(?:\s*date|d)?|come\s+out|coming\s+out|launch(?:ed|ing)?|drop(?:ped)?|price|cost|on\s+sale|discount|protondb|rating|reviews?|metacritic|servers?|server\s+status|player\s*count|concurrent\s+players|steam\s*charts|official|fan[\s-]?made|worth\s+it|verified|playable|compatible)\b.*$",
+    re.IGNORECASE,
+)
+
+_MEDIA_SUFFIX_RE = re.compile(r"(?:\s+(?:video\s+game|pc\s+game|steam\s+game|game|title|series|franchise))+$", re.IGNORECASE)
+
+_LEADING_NOISE_RE = re.compile(
+    r"^(?:the\s+(?:latest|newest|current|recent)\s+|(?:latest|newest|current|recent)\s+|(?:tell\s+me\s+about|info(?:rmation)?\s+(?:on|about)|what(?:'s|\s+is|\s+are)|who\s+(?:made|developed|published)|when\s+(?:did|does|is|will)|how\s+much\s+(?:is|does)|check|search\s+for|look\s+up)\s+)+",
+    re.IGNORECASE,
+)
+
+_ANCHOR_PATTERNS = (
+    re.compile(
+        r"\b(?:tell\s+me\s+about|info(?:rmation)?\s+(?:on|about)|regarding)\s+([a-z0-9][a-z0-9:'’&+\- ]{1,56})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:for|about)\s+([a-z0-9][a-z0-9:'’&+\- ]{1,56})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:what\s+is|what's|who\s+(?:made|developed|published)|when\s+(?:did|does|is|will)|how\s+much\s+(?:is|does)|is|are)\s+([a-z0-9][a-z0-9:'’&+\- ]{1,56})",
+        re.IGNORECASE,
+    ),
+)
+
+_LOW_PRIORITY_APP_RE = re.compile(
+    r"\b(?:demo|soundtrack|ost|artbook|upgrade\s+pack|season\s+pass|character\s+customization|dlc|episode\s+\d+|wallpaper)\b",
+    re.IGNORECASE,
+)
+
+_GAME_ENTITY_SIGNAL_RE = re.compile(
+    r"\b(?:game|games|video\s+game|pc\s+game|steam|dlc|expansion|sequel|proton|protondb|deck\s+verified|metacritic|patch|hotfix|changelog|nerf|buff|server\s*status|player\s*count|steam\s*charts|release\s*date|released\s+on\s+steam)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_for_match(text: str) -> str:
+    """Lowercase and normalize punctuation/whitespace for title matching."""
+    txt = str(text or "").lower().replace("’", "'").replace("—", "-").replace("–", "-")
+    txt = re.sub(r"[^a-z0-9\s]", " ", txt)
+    return " ".join(txt.split())
+
+
+def extract_sequel_markers(text: str) -> List[str]:
+    """Extract normalized sequel numbers (digits 1-99 or Roman numerals ii-x)."""
+    norm = normalize_for_match(text)
+    tokens = norm.split()
+    markers: List[str] = []
+    for idx, tok in enumerate(tokens):
+        prev = tokens[idx - 1] if idx > 0 else ""
+        if prev in _NON_SEQUEL_WORDS:
+            continue
+        if tok in _ROMAN_TO_ARABIC:
+            val = _ROMAN_TO_ARABIC[tok]
+            if val not in markers:
+                markers.append(val)
+        elif tok.isdigit() and 1 <= int(tok) <= 99:
+            if tok not in markers:
+                markers.append(tok)
+    return markers
+
+
+def _clean_candidate_span(raw: str) -> str:
+    txt = " ".join(str(raw or "").split()).strip(" ?.,!\"'")
+    if not txt:
+        return ""
+    txt = _TAIL_CUT_RE.sub("", txt).strip(" ?.,!\"'")
+    txt = _LEADING_NOISE_RE.sub("", txt).strip(" ?.,!\"'")
+    txt = _MEDIA_SUFFIX_RE.sub("", txt).strip(" ?.,!\"'")
+    # Handle cases like "the latest patch for dota 2" caught by an earlier anchor
+    if " for " in txt.lower():
+        after_for = re.split(r"\bfor\b", txt, maxsplit=1, flags=re.IGNORECASE)[-1].strip()
+        if after_for:
+            txt = _MEDIA_SUFFIX_RE.sub("", _TAIL_CUT_RE.sub("", after_for)).strip(" ?.,!\"'")
+    return txt[:80]
+
+
+def _meaningful_tokens(text: str, keep_digits: bool = True) -> List[str]:
+    norm = normalize_for_match(text)
+    out: List[str] = []
+    for tok in norm.split():
+        if tok in _QUERY_STOPWORDS or tok in _CONNECTORS:
+            continue
+        if tok.isdigit():
+            if keep_digits:
+                out.append(tok)
+            continue
+        if len(tok) >= 2 or tok in _ROMAN_TO_ARABIC:
+            out.append(_ROMAN_TO_ARABIC.get(tok, tok))
+    return out
+
+
+def extract_candidate_titles(
+    question: str,
+    active_title: str = "",
+    is_game: bool = True,
+) -> Tuple[List[str], bool]:
+    """Return (ordered_title_candidates, matches_active_game) preserving digits and title connectors."""
+    q_clean = " ".join(str(question or "").split())
+    q_norm = normalize_for_match(q_clean)
+    active_clean = str(active_title or "").strip()
+    active_norm = normalize_for_match(active_clean)
+
+    if is_game and active_clean and active_norm and active_norm in q_norm:
+        return ([active_clean], True)
+
+    candidates: List[str] = []
+
+    def _add_candidate(raw_cand: str) -> None:
+        cleaned = _clean_candidate_span(raw_cand)
+        if not cleaned or not _meaningful_tokens(cleaned):
+            return
+        if active_norm and normalize_for_match(cleaned) == active_norm:
+            return
+        if cleaned.lower() not in [c.lower() for c in candidates]:
+            candidates.append(cleaned)
+        no_the = re.sub(r"^the\s+", "", cleaned, flags=re.IGNORECASE).strip()
+        if no_the and no_the.lower() not in [c.lower() for c in candidates] and _meaningful_tokens(no_the):
+            candidates.append(no_the)
+
+    for pat in _ANCHOR_PATTERNS:
+        m = pat.search(q_clean)
+        if m:
+            _add_candidate(m.group(1))
+            if candidates:
+                break
+
+    if candidates:
+        return (candidates[:2], False)
+
+    if is_game and active_clean:
+        return ([active_clean], True)
+
+    # Token fallback preserving digits (e.g. "2", "3") and meaningful title words
+    stripped_q = _CLEAN_FALLBACK_STR(q_clean)
+    if stripped_q and _meaningful_tokens(stripped_q):
+        return ([stripped_q[:80]], False)
+
+    words = _meaningful_tokens(q_clean)
+    if words:
+        return ([" ".join(words[:6])], False)
+    return ([], False)
+
+
+def _CLEAN_FALLBACK_STR(q_clean: str) -> str:
+    txt = _LEADING_NOISE_RE.sub("", q_clean).strip(" ?.,!\"'")
+    txt = _TAIL_CUT_RE.sub("", txt).strip(" ?.,!\"'")
+    txt = _MEDIA_SUFFIX_RE.sub("", txt).strip(" ?.,!\"'")
+    return txt
+
+
+def has_game_entity_signal(question: str, is_game: bool = True) -> bool:
+    """Return True when the prompt clearly concerns a video game or active game session."""
+    if is_game:
+        return True
+    return bool(_GAME_ENTITY_SIGNAL_RE.search(str(question or "")))
+
+
+def score_steam_store_candidate(
+    query_candidates: List[str],
+    item_name: str,
+    item_type: str = "app",
+) -> float:
+    """Score a Steam Store search result against normalized query title candidates."""
+    if item_type != "app" or not item_name or not query_candidates:
+        return -100.0
+
+    item_norm = normalize_for_match(item_name)
+    item_variants = [normalize_for_match(seg) for seg in re.split(r"[/|:]", item_name) if seg.strip()]
+    if item_norm not in item_variants:
+        item_variants.insert(0, item_norm)
+
+    item_tokens = set(_meaningful_tokens(item_name))
+    item_markers = set(extract_sequel_markers(item_name))
+    best_score = -100.0
+
+    for cand in query_candidates:
+        cand_norm = normalize_for_match(cand)
+        cand_tokens = set(_meaningful_tokens(cand))
+        cand_markers = set(extract_sequel_markers(cand))
+        if not cand_tokens:
+            continue
+
+        score = 0.0
+        if cand_norm in item_variants:
+            score += 100.0
+        elif any(v.startswith(cand_norm) for v in item_variants if len(cand_norm) >= 3):
+            score += 78.0
+
+        overlap = len(cand_tokens & item_tokens)
+        if overlap == 0:
+            continue
+        recall = overlap / len(cand_tokens)
+        precision = overlap / max(1, len(item_tokens))
+        score += (recall * 45.0) + (precision * 25.0)
+
+        if cand_markers:
+            if cand_markers & item_markers:
+                score += 25.0
+            else:
+                score -= 80.0
+        elif item_markers and not _LOW_PRIORITY_APP_RE.search(item_name):
+            # Slight preference for original entry if query has no sequel number
+            score -= 6.0
+
+        if _LOW_PRIORITY_APP_RE.search(item_name) and not _LOW_PRIORITY_APP_RE.search(cand):
+            score -= 55.0
+
+        if score > best_score:
+            best_score = score
+
+    return best_score
+
+
+def is_wikipedia_title_relevant(
+    question: str,
+    page_title: str,
+    page_desc: str = "",
+    page_extract: str = "",
+    extra_candidates: Optional[List[str]] = None,
+) -> bool:
+    """Reject obvious false-positive Wikipedia articles (wrong sequel, TV season vs game, unrelated title)."""
+    q_norm = normalize_for_match(question)
+    title_norm = normalize_for_match(page_title)
+    desc_norm = normalize_for_match(page_desc)
+
+    # If the user asked specifically about a game and Wikipedia returned a TV/anime season, reject
+    if re.search(r"\b(?:video\s+|pc\s+)?game\b", q_norm) and re.search(r"\bseason\s+\d+\b", f"{title_norm} {desc_norm}"):
+        if "game" not in title_norm and "video game" not in desc_norm:
+            return False
+
+    ref_text = " ".join([question] + list(extra_candidates or []))
+    q_markers = set(extract_sequel_markers(ref_text))
+    page_markers = set(extract_sequel_markers(page_title))
+    if q_markers and page_markers and not (q_markers & page_markers):
+        return False
+    # When user asks about a sequel (e.g. "Attack on Titan 3") and Wikipedia only matched the original ("Attack on Titan")
+    if q_markers and not page_markers and extra_candidates:
+        if any(m in extract_sequel_markers(c) for c in extra_candidates for m in q_markers):
+            # Only allow if the extract explicitly mentions the sequel number alongside game/release terms
+            extract_head = normalize_for_match(page_extract[:400])
+            if not any(m in extract_head.split() for m in q_markers):
+                return False
+
+    q_tokens = set(_meaningful_tokens(question, keep_digits=False))
+    for cand in (extra_candidates or []):
+        q_tokens.update(_meaningful_tokens(cand, keep_digits=False))
+    if not q_tokens:
+        return True
+
+    surface = f"{page_title} {page_desc} {page_extract[:260]}"
+    surface_tokens = set(_meaningful_tokens(surface, keep_digits=False))
+    overlap = len(q_tokens & surface_tokens)
+    if overlap == 0:
+        return False
+
+    # If extra entity candidates are known (e.g. "dota 2" -> {"dota"}), require at least one core candidate token in page title/desc
+    if extra_candidates:
+        cand_tokens = set()
+        for cand in extra_candidates:
+            cand_tokens.update(_meaningful_tokens(cand, keep_digits=False))
+        title_desc_tokens = set(_meaningful_tokens(f"{page_title} {page_desc}", keep_digits=False))
+        if cand_tokens and not (cand_tokens & title_desc_tokens):
+            return False
+
+    return True

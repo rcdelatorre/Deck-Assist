@@ -21,6 +21,7 @@ from .gemini_client import (
     format_gemini_error,
     is_auth_error,
 )
+from .live_gaming_apis import prewarm_active_game_cache
 from .live_ws import LiveWsPool
 from .native_capture import NativeCaptureRunner, cancel_task_safely
 from .qa_pipeline import (
@@ -82,6 +83,7 @@ class VoiceSessionController:
         self._voice_lock = asyncio.Lock()
         self._voice_timeout_task: Optional[asyncio.Task] = None
         self._screen_capture_task: Optional[asyncio.Task] = None
+        self._prewarm_task: Optional[asyncio.Task] = None
         self._background_tasks: Set[asyncio.Task] = set()
 
         self._voice_screen_b64: str = ""
@@ -179,6 +181,25 @@ class VoiceSessionController:
             pass
         except Exception:
             pass
+
+    async def _prewarm_active_game_context(self) -> None:
+        try:
+            if not bool(self._settings.data.get("search_grounding_enabled", True)):
+                return
+            ctx = await asyncio.to_thread(self._steam.resolve_game_context_sync, "", 0, "", True)
+            app_id = int(ctx.get("appid") or ctx.get("appId") or 0)
+            if ctx.get("is_game") and app_id > 0:
+                await asyncio.to_thread(prewarm_active_game_cache, app_id)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    def _schedule_active_game_prewarm(self) -> None:
+        if not bool(self._settings.data.get("search_grounding_enabled", True)):
+            return
+        if self._prewarm_task is None or self._prewarm_task.done():
+            self._prewarm_task = self._track_task(self._prewarm_active_game_context())
 
     async def capture_clean_screen_snapshot(self) -> Dict[str, Any]:
         if not bool(self._settings.data.get("screen_vision_enabled", True)):
@@ -343,6 +364,7 @@ class VoiceSessionController:
             self._capture.live_stt_task = self._track_task(
                 self._capture.live_transcribe_loop(lambda: (self._voice_speech_detected, self._voice_live_level))
             )
+            self._schedule_active_game_prewarm()
             return {"ok": True}
 
     async def push_web_live_pcm(self, pcm_b64: str) -> Dict[str, Any]:
@@ -438,6 +460,7 @@ class VoiceSessionController:
         )
         if not defer_vision and not keep_screen and bool(self._settings.data.get("screen_vision_enabled", True)):
             self._screen_capture_task = self._track_task(self._prefetch_voice_screen_snapshot())
+        self._schedule_active_game_prewarm()
         if self._logger is not None:
             self._logger.info(f"Native voice capture started ({backend_name}, pipe={self._capture.is_pipe})")
         return {"ok": True, "backend": backend_name}
@@ -629,7 +652,7 @@ class VoiceSessionController:
                     vision_enabled=vision_enabled,
                     allow_screen_retry=allow_screen_retry,
                     schema=TIP_RESPONSE_SCHEMA,
-                    total_budget_sec=9.5,
+                    total_budget_sec=12.0,
                     on_status=_on_status,
                 )
                 if needs_retry:
@@ -685,8 +708,9 @@ class VoiceSessionController:
                     vision_enabled=vision_enabled,
                     allow_screen_retry=False,
                     schema=TIP_RESPONSE_SCHEMA,
-                    total_budget_sec=9.5,
+                    total_budget_sec=12.0,
                     force_search=True,
+                    prefer_game_news=bool(ctx["is_game"]),
                     allow_search_retry=False,
                     on_status=_on_status,
                 )

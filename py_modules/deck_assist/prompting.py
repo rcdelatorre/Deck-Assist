@@ -1,5 +1,6 @@
 """Gemini prompt construction, JSON schema definitions, response normalization, and error formatting."""
 
+from datetime import datetime, timezone
 import json
 import re
 from typing import Any, Dict, List, Optional, Sequence
@@ -40,13 +41,51 @@ VOICE_RESPONSE_SCHEMA: Dict[str, Any] = _build_schema("voiceTip", include_transc
 VOICE_RESPONSE_WITH_SEARCH_SCHEMA: Dict[str, Any] = _build_schema("voiceTip", include_transcript=True, include_search=True)
 
 
+STYLE_RULES: Dict[str, str] = {
+    "concise": (
+        "CONCISE HUD STYLE: Answer in 1-2 ultra-brief, direct sentences (under 45 words total) "
+        "scannable in 3 seconds on a Steam Deck screen. Zero filler or preamble."
+    ),
+    "tactical": (
+        "TACTICAL STYLE: Focus on concrete mechanics, dodge/parry timing windows, "
+        "stamina/resource economy, weaknesses, and actionable steps in 2-4 crisp sentences. "
+        'Prefer category "Combat", "Mechanics", or "Build" for gameplay questions.'
+    ),
+    "step_by_step": (
+        "STEP-BY-STEP STYLE: Format the solution as a concise numbered list (1., 2., 3.) "
+        "with each numbered step on its own line (separated by \\n), ordered cleanly from "
+        "first action to goal—ideal for multi-stage quests, puzzles, crafting chains, or menus. "
+        "Keep to 3-5 short steps with zero fluff."
+    ),
+    "theorycraft": (
+        "BUILD & NUMBERS STYLE: Prioritize exact stat breakpoints, scaling/multiplier interactions, "
+        "gear or talent synergies, and concrete DPS vs. survivability trade-offs in 2-4 focused sentences. "
+        'Prefer category "Build" or "Mechanics" for gameplay questions.'
+    ),
+    "beginner": (
+        "BEGINNER COACH STYLE: Explain mechanics in plain, encouraging language with zero genre shorthand "
+        "or unexplained acronyms, and recommend the safest, lowest-execution approach first in 2-4 clear sentences."
+    ),
+    "deck_tuner": (
+        "DECK & CONTROLS STYLE: Tailor advice first for Steam Deck handheld play—map controls exclusively "
+        "to Deck buttons/triggers/gyro/back-paddles (never PC keyboard/mouse binds) and highlight relevant "
+        "FPS/TDP/Proton or UI-readability trade-offs in 2-4 crisp sentences."
+    ),
+    "lore": (
+        "LORE & SECRETS STYLE: Blend practical guidance with rich in-world lore context, "
+        "item/character history, environmental clues, and hidden secrets in 2-4 engaging sentences. "
+        'Prefer category "Lore" or "Exploration" for gameplay questions.'
+    ),
+}
+
+
 def normalize_profile_fields(profile: Dict[str, Any]) -> None:
     if not isinstance(profile, dict):
         return
     spoiler = str(profile.get("spoiler_policy") or "balanced").strip().lower()
     profile["spoiler_policy"] = spoiler if spoiler in ("strict", "balanced", "full") else "balanced"
     style = str(profile.get("assistant_style") or "concise").strip().lower()
-    profile["assistant_style"] = style if style in ("concise", "tactical", "lore") else "concise"
+    profile["assistant_style"] = style if style in STYLE_RULES else "concise"
 
 
 def has_http_code(err_msg: str, codes: Sequence[int]) -> bool:
@@ -142,6 +181,112 @@ def pick_preferred_error(errors: List[Exception]) -> Exception:
     return errors[-1]
 
 
+def _build_spoiler_rule(spoiler: str) -> str:
+    if spoiler == "strict":
+        return (
+            "STRICT ZERO-SPOILER GUARD: Never reveal late-game boss names, story culprits, "
+            "plot twists, secret endings, or unencountered zone names beyond the player progression/achievements shown. "
+            "Give gentle, spoiler-free directional hints and general mechanics only."
+        )
+    if spoiler == "full":
+        return (
+            "FULL WALKTHROUGH (SPOILERS ALLOWED): Provide complete, unredacted answers including "
+            "exact boss/NPC/item names, precise locations, secret unlocks, optimal strategies, "
+            "and full story/ending details."
+        )
+    return (
+        "BALANCED SPOILER GUARD: Provide clear solutions, mechanics, and immediate area guidance "
+        "calibrated to the player progression while omitting major plot twists, character fates, and ending spoilers."
+    )
+
+
+def _build_style_rule(style: str) -> str:
+    return STYLE_RULES.get(style, STYLE_RULES["concise"])
+
+
+def _build_vision_line(
+    has_active_game: bool,
+    vision_enabled: bool,
+    has_vision: bool,
+    allow_screen_retry: bool,
+) -> str:
+    if has_vision:
+        if has_active_game:
+            return (
+                "LIVE SCREEN SNAPSHOT ATTACHED: Inspect the attached full-screen unobstructed game snapshot "
+                "(HUD, menus, enemies, inventory, icons, and text) accurately. Set needsScreen=false.\n"
+            )
+        return (
+            "LIVE SCREEN SNAPSHOT ATTACHED: The player is on SteamOS Home/Library/Store. Inspect the attached "
+            "full-screen unblurred SteamOS snapshot accurately to answer what is visible on screen. Set needsScreen=false.\n"
+        )
+    if vision_enabled and allow_screen_retry:
+        return (
+            "ON-DEMAND SCREEN VISION AVAILABLE (NO IMAGE ATTACHED YET): The menu stayed open to avoid unnecessary screen peeking. "
+            "ONLY if answering this specific question accurately REQUIRES seeing what is currently displayed on screen "
+            "(e.g., an unnamed item, boss, HUD icon, dialogue, puzzle state, UI error, or screen layout), set needsScreen=true in JSON. "
+            "For general gameplay, lore, build, SteamOS telemetry, or non-visual questions, set needsScreen=false and answer directly.\n"
+        )
+    if vision_enabled:
+        return (
+            "NO LIVE SCREEN IMAGE ATTACHED: No non-black live screen frame could be captured from the SteamOS compositor right now. "
+            "Set needsScreen=false. If the player specifically asks what you currently see on screen, clearly state that no live "
+            "screen frame could be captured on this display layer right now (never claim you see a black screen), and use the Steam context above if relevant.\n"
+        )
+    return (
+        "SCREEN VISION OFF: Screen Vision Context is disabled. Set needsScreen=false. If the player asks what is on screen, "
+        "remind them to enable Screen Vision Context in the Quick Access Menu.\n"
+    )
+
+
+def _build_context_routing(
+    has_active_game: bool,
+    game_title: str,
+    scene_context: str,
+    telemetry_lines: Sequence[str],
+    vision_line: str,
+) -> str:
+    telemetry_block = ("\n".join(telemetry_lines) + "\n") if telemetry_lines else ""
+    if not has_active_game:
+        return (
+            "NO GAME CURRENTLY RUNNING: The player is on SteamOS Home/Library.\n"
+            + telemetry_block
+            + vision_line
+            + 'Answer Steam Deck, gaming, or general questions directly and set contextScope="general" (or "game" if they name a specific game).'
+        )
+    return (
+        f'PRIMARY GAME CONTEXT: The player currently has "{game_title}" open on their Steam Deck.\n'
+        + (f"Current Scene Info: {scene_context}\n" if scene_context else "")
+        + telemetry_block
+        + vision_line
+        + "SMART INTENT DISAMBIGUATION (CRITICAL):\n"
+        + f'1. IN-GAME / ON-SCREEN QUESTION: If the question relates to "{game_title}", gameplay, bosses, items, builds, quests, controls, lore, OR references what is on screen ("what is this?", "how do I beat this?", "where do I go?"), ground your answer in "{game_title}" + the Steam telemetry/snapshot, set contextScope="game", and apply Spoiler Policy + Response Style strictly.\n'
+        + '2. STEAM DECK / STEAMOS QUESTION: If the user asks about FPS, battery, thermals, Proton, controller bindings, FSR, or storage, use the live SteamOS Telemetry & Controller Layout above to give exact hardware-aware advice and set contextScope="general" (category="SteamOS").\n'
+        + f'3. OUTSIDE-GAME QUESTION: If the user explicitly names a DIFFERENT game or asks a general real-world/coding/trivia question unrelated to "{game_title}", ignore the game snapshot/metadata, answer THAT question directly and accurately without forcing "{game_title}" into the answer, and set contextScope="general" (category="General").'
+    )
+
+
+def _build_search_rule(has_live_context: bool, search_enabled: bool, allow_search_retry: bool) -> str:
+    if has_live_context:
+        return (
+            "LIVE PUBLIC API DATA ATTACHED: Ground your answer strictly in the verified Steam, ProtonDB, "
+            "Wikipedia, or Hacker News data included in the prompt. Never contradict or extrapolate beyond those "
+            "attached facts, and do not include raw URLs in the tip. If Steam News confirms a newer patch exists "
+            "after your training data without detailing the specific recipe, stat, or change asked about, cite the "
+            "current patch version and clearly note that the exact detail was not verified in the patch summary."
+        )
+    if search_enabled and allow_search_retry:
+        return (
+            "SMART WEB SEARCH: Compare the question against Current Date (UTC). Set needsWebSearch=true proactively "
+            "whenever answering accurately could depend on post-cutoff or mutable facts—including live-service "
+            "meta/tier lists/builds, items, crafting recipes, stats, or mechanics in actively updated games that may "
+            "have been added, removed, or rebalanced, as well as recent patches, releases, sequels, prices, ProtonDB "
+            "compatibility, or uncertain real-world facts. NEVER guess outdated values. Keep needsWebSearch=false only "
+            "for timeless core controls, static story/lore, or stable mechanics you are 100% certain of."
+        )
+    return ""
+
+
 def build_system_instruction(
     settings: Dict[str, Any],
     game_title: str,
@@ -161,116 +306,25 @@ def build_system_instruction(
     style = profile.get("assistant_style", "concise")
     has_active_game = bool(is_game) and not is_non_game_title(game_title)
     telemetry_lines = format_telemetry_lines(game_ctx or {})
-
-    if spoiler == "strict":
-        spoiler_rule = (
-            "STRICT ZERO-SPOILER GUARD: Never reveal late-game boss names, story culprits, "
-            "plot twists, secret endings, or unencountered zone names beyond the player progression/achievements shown. "
-            "Give gentle, spoiler-free directional hints and general mechanics only."
-        )
-    elif spoiler == "full":
-        spoiler_rule = (
-            "FULL WALKTHROUGH (SPOILERS ALLOWED): Provide complete, unredacted answers including "
-            "exact boss/NPC/item names, precise locations, secret unlocks, optimal strategies, "
-            "and full story/ending details."
-        )
-    else:
-        spoiler_rule = (
-            "BALANCED SPOILER GUARD: Provide clear solutions, mechanics, and immediate area guidance "
-            "calibrated to the player progression while omitting major plot twists, character fates, and ending spoilers."
-        )
-
-    if style == "tactical":
-        style_rule = (
-            "TACTICAL STYLE: Focus on concrete mechanics, dodge/parry timing windows, "
-            "stamina/resource economy, weaknesses, and actionable steps in 2-4 crisp sentences. "
-            'Prefer category "Combat", "Mechanics", or "Build" for gameplay questions.'
-        )
-    elif style == "lore":
-        style_rule = (
-            "LORE & SECRETS STYLE: Blend practical guidance with rich in-world lore context, "
-            "item/character history, environmental clues, and hidden secrets in 2-4 engaging sentences. "
-            'Prefer category "Lore" or "Exploration" for gameplay questions.'
-        )
-    else:
-        style_rule = (
-            "CONCISE HUD STYLE: Answer in 1-2 ultra-brief, direct sentences (under 45 words total) "
-            "scannable in 3 seconds on a Steam Deck screen. Zero filler or preamble."
-        )
-
     vision_enabled = bool(settings.get("screen_vision_enabled", True))
-    if has_vision:
-        if has_active_game:
-            vision_line = (
-                "LIVE SCREEN SNAPSHOT ATTACHED: Inspect the attached full-screen unobstructed game snapshot "
-                "(HUD, menus, enemies, inventory, icons, and text) accurately. Set needsScreen=false.\n"
-            )
-        else:
-            vision_line = (
-                "LIVE SCREEN SNAPSHOT ATTACHED: The player is on SteamOS Home/Library/Store. Inspect the attached "
-                "full-screen unblurred SteamOS snapshot accurately to answer what is visible on screen. Set needsScreen=false.\n"
-            )
-    elif vision_enabled and allow_screen_retry:
-        vision_line = (
-            "ON-DEMAND SCREEN VISION AVAILABLE (NO IMAGE ATTACHED YET): The menu stayed open to avoid unnecessary screen peeking. "
-            "ONLY if answering this specific question accurately REQUIRES seeing what is currently displayed on screen "
-            "(e.g., an unnamed item, boss, HUD icon, dialogue, puzzle state, UI error, or screen layout), set needsScreen=true in JSON. "
-            "For general gameplay, lore, build, SteamOS telemetry, or non-visual questions, set needsScreen=false and answer directly.\n"
-        )
-    elif vision_enabled:
-        vision_line = (
-            "NO LIVE SCREEN IMAGE ATTACHED: No non-black live screen frame could be captured from the SteamOS compositor right now. "
-            "Set needsScreen=false. If the player specifically asks what you currently see on screen, clearly state that no live "
-            "screen frame could be captured on this display layer right now (never claim you see a black screen), and use the Steam context above if relevant.\n"
-        )
-    else:
-        vision_line = (
-            "SCREEN VISION OFF: Screen Vision Context is disabled. Set needsScreen=false. If the player asks what is on screen, "
-            "remind them to enable Screen Vision Context in the Quick Access Menu.\n"
-        )
-
-    telemetry_block = ("\n".join(telemetry_lines) + "\n") if telemetry_lines else ""
-    if has_active_game:
-        context_routing = (
-            f'PRIMARY GAME CONTEXT: The player currently has "{game_title}" open on their Steam Deck.\n'
-            + (f"Current Scene Info: {scene_context}\n" if scene_context else "")
-            + telemetry_block
-            + vision_line
-            + "SMART INTENT DISAMBIGUATION (CRITICAL):\n"
-            + f'1. IN-GAME / ON-SCREEN QUESTION: If the question relates to "{game_title}", gameplay, bosses, items, builds, quests, controls, lore, OR references what is on screen ("what is this?", "how do I beat this?", "where do I go?"), ground your answer in "{game_title}" + the Steam telemetry/snapshot, set contextScope="game", and apply Spoiler Policy + Response Style strictly.\n'
-            + '2. STEAM DECK / STEAMOS QUESTION: If the user asks about FPS, battery, thermals, Proton, controller bindings, FSR, or storage, use the live SteamOS Telemetry & Controller Layout above to give exact hardware-aware advice and set contextScope="general" (category="SteamOS").\n'
-            + f'3. OUTSIDE-GAME QUESTION: If the user explicitly names a DIFFERENT game or asks a general real-world/coding/trivia question unrelated to "{game_title}", ignore the game snapshot/metadata, answer THAT question directly and accurately without forcing "{game_title}" into the answer, and set contextScope="general" (category="General").'
-        )
-    else:
-        context_routing = (
-            "NO GAME CURRENTLY RUNNING: The player is on SteamOS Home/Library.\n"
-            + telemetry_block
-            + vision_line
-            + 'Answer Steam Deck, gaming, or general questions directly and set contextScope="general" (or "game" if they name a specific game).'
-        )
-
     search_enabled = bool(settings.get("search_grounding_enabled", True))
-    search_rule = ""
-    if has_live_context:
-        search_rule = (
-            "LIVE PUBLIC API DATA ATTACHED: Ground your answer in the verified Steam, ProtonDB, "
-            "Wikipedia, or Hacker News data included in the prompt. Do not include raw URLs in the tip."
-        )
-    elif search_enabled and allow_search_retry:
-        search_rule = (
-            "SMART WEB SEARCH: Set needsWebSearch=true ONLY if answering accurately strictly requires live or "
-            "external facts (recent patches, current prices, ProtonDB compatibility, release dates, real-world facts); "
-            "otherwise false. Still provide your best helpful answer in tip."
-        )
+
+    vision_line = _build_vision_line(has_active_game, vision_enabled, has_vision, allow_screen_retry)
+    context_routing = _build_context_routing(
+        has_active_game, game_title, scene_context, telemetry_lines, vision_line
+    )
+    search_rule = _build_search_rule(has_live_context, search_enabled, allow_search_retry)
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     lines = [
         "You are Deck Assist, a fast, highly accurate Steam Deck assistant inside the Decky Loader Quick Access Menu.",
+        f"Current Date (UTC): {today_utc}",
         "CRITICAL RULE: Directly and faithfully answer whatever the player actually asked. Be concrete and accurate.",
         context_routing,
         f"Player Tag: {profile.get('gamer_tag', 'DeckPlayer')}",
         f"Custom Notes: {profile.get('custom_context', '')}" if profile.get("custom_context") else "",
-        f"Spoiler Policy ({spoiler}): {spoiler_rule}",
-        f"Response Style ({style}): {style_rule}",
+        f"Spoiler Policy ({spoiler}): {_build_spoiler_rule(spoiler)}",
+        f"Response Style ({style}): {_build_style_rule(style)}",
         search_rule,
         "Return compact JSON strictly matching the schema.",
     ]

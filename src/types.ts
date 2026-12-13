@@ -1,4 +1,11 @@
-export type AssistantStyle = "concise" | "tactical" | "lore";
+export type AssistantStyle =
+  | "concise"
+  | "tactical"
+  | "step_by_step"
+  | "theorycraft"
+  | "beginner"
+  | "deck_tuner"
+  | "lore";
 export type SpoilerPolicy = "strict" | "balanced" | "full";
 export type VoiceState = "idle" | "recording" | "thinking";
 export type RecordingMode = "none" | "native" | "web";
@@ -14,7 +21,31 @@ export const STYLE_OPTION_INFO = [
     value: "tactical",
     label: "Tactical",
     shortDesc: "Combat timings, counters, builds & stamina tips",
-    detail: "Focuses on parry/dodge timings, stamina management, optimal counters, and build synergies.",
+    detail: "Focuses on parry/dodge timings, stamina management, optimal counters, and combat execution.",
+  },
+  {
+    value: "step_by_step",
+    label: "Step-by-Step",
+    shortDesc: "Ordered 1 → 2 → 3 walkthrough for quests, puzzles & menus",
+    detail: "Breaks multi-stage quests, crafting chains, puzzles, or SteamOS settings into short numbered steps.",
+  },
+  {
+    value: "theorycraft",
+    label: "Build & Numbers",
+    shortDesc: "Stat breakpoints, scaling, synergies & DPS trade-offs",
+    detail: "Prioritizes scaling math, stat breakpoints, item/talent synergies, and loadout trade-offs.",
+  },
+  {
+    value: "beginner",
+    label: "Beginner Coach",
+    shortDesc: "Plain-language tips without jargon, safest route first",
+    detail: "Explains mechanics clearly without genre shorthand and favors forgiving, low-risk strategies.",
+  },
+  {
+    value: "deck_tuner",
+    label: "Deck & Controls",
+    shortDesc: "Steam Deck button/gyro binds & FPS/TDP/Proton tuning",
+    detail: "Keeps controls mapped strictly to Steam Deck buttons/gyro and surfaces relevant FPS, TDP, or Proton tips.",
   },
   {
     value: "lore",
