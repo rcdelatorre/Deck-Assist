@@ -1,31 +1,54 @@
-"""Thread-safe TTL caching with stale-while-revalidate, negative caching, allowlisted HTTPS JSON fetching, and markup sanitization."""
+"""Thread-safe TTL caching with stale-while-revalidate, negative caching, pooled HTTPS JSON fetching, and markup sanitization."""
 
 from concurrent.futures import Future, wait as futures_wait
 import html
+import http.client
 import json
 import re
 import ssl
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+
+from .http_pool import PooledHttpsTransport, get_shared_ssl_context
 
 _CACHE_TTL_SEC = 300.0
 _CACHE_STALE_TTL_SEC = 1800.0
 _CACHE_NEGATIVE_TTL_SEC = 45.0
+_TRANSIENT_NEGATIVE_TTL_SEC = 6.0
 _CACHE_MAX_ENTRIES = 64
 _DEFAULT_TIMEOUT_SEC = 2.4
 _MAX_RESPONSE_BYTES = 256 * 1024
 
 _USER_AGENT = "DeckAssist/1.0 (+https://github.com/rcdelatorre/Deck-Assist)"
-_SSL_CTX = ssl.create_default_context()
 
 _HTML_TAG_RE = re.compile(r"<[^>]{1,200}>")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _BBCODE_RE = re.compile(r"\[/?[a-zA-Z*][^\]]{0,120}\]")
 _CLAN_IMG_RE = re.compile(r"\{STEAM_CLAN_[A-Z_]+\}\S*", re.IGNORECASE)
+
+_HOST_POOL_LOCK = threading.Lock()
+_HOST_POOLS: Dict[str, PooledHttpsTransport] = {}
+
+
+def _get_host_transport(host: str) -> PooledHttpsTransport:
+    key = host.lower()
+    with _HOST_POOL_LOCK:
+        pool = _HOST_POOLS.get(key)
+        if pool is None:
+            pool = PooledHttpsTransport(host=key, port=443, ssl_context=get_shared_ssl_context())
+            _HOST_POOLS[key] = pool
+        return pool
+
+
+def clear_public_http_pools() -> None:
+    """Close idle pooled public API connections (for shutdown/tests)."""
+    with _HOST_POOL_LOCK:
+        pools = list(_HOST_POOLS.values())
+        _HOST_POOLS.clear()
+    for pool in pools:
+        pool.clear_idle()
 
 
 class TtlCache:
@@ -84,18 +107,19 @@ class TtlCache:
             self._evict_if_full_locked(key, now)
             self._store[key] = (fresh_until, stale_until, False, value)
 
-    def set_negative(self, key: str) -> None:
-        if self._neg_ttl <= 0:
+    def set_negative(self, key: str, ttl_sec: Optional[float] = None) -> None:
+        neg_ttl = self._neg_ttl if ttl_sec is None else max(0.0, float(ttl_sec))
+        if neg_ttl <= 0:
             return
         now = time.monotonic()
         with self._lock:
             existing = self._store.get(key)
             if existing is not None and not existing[2] and existing[1] > now:
                 # Preserve existing positive payload in stale window while cooling down retries
-                self._store[key] = (now + self._neg_ttl, existing[1], False, existing[3])
+                self._store[key] = (now + neg_ttl, existing[1], False, existing[3])
                 return
             self._evict_if_full_locked(key, now)
-            neg_until = now + self._neg_ttl
+            neg_until = now + neg_ttl
             self._store[key] = (neg_until, neg_until, True, None)
 
     def clear(self) -> None:
@@ -131,9 +155,11 @@ def fetch_allowlisted_json(
     cache: TtlCache,
     timeout_sec: float = _DEFAULT_TIMEOUT_SEC,
 ) -> Optional[Any]:
-    """Perform a bounded HTTPS GET with strict host allowlist, size cap, and stale-on-error TTL cache."""
+    """Perform a pooled, bounded IPv4-first HTTPS GET with host allowlist, size cap, and stale-on-error cache."""
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.netloc.lower() not in allowed_hosts:
+    host = (parsed.hostname or "").lower()
+    netloc = parsed.netloc.lower()
+    if parsed.scheme != "https" or not host or netloc not in allowed_hosts or (parsed.port not in (None, 443)):
         return None
     status, cached = cache.lookup(url)
     if status == "fresh":
@@ -142,28 +168,33 @@ def fetch_allowlisted_json(
         return None
     stale_fallback = cached if status == "stale" else None
 
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": _USER_AGENT,
-            "Accept": "application/json",
-        },
-        method="GET",
-    )
+    path_and_query = parsed.path or "/"
+    if parsed.query:
+        path_and_query = f"{path_and_query}?{parsed.query}"
+
+    transport = _get_host_transport(host)
+    headers = {
+        "User-Agent": _USER_AGENT,
+        "Accept": "application/json",
+    }
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec, context=_SSL_CTX) as resp:
-            if getattr(resp, "status", 200) != 200:
-                cache.set_negative(url)
-                return stale_fallback
-            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_RESPONSE_BYTES:
-                cache.set_negative(url)
-                return stale_fallback
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            cache.set(url, data)
-            return data
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+        http_status, raw = transport.get_bytes(
+            path_and_query,
+            headers=headers,
+            timeout_sec=timeout_sec,
+            max_bytes=_MAX_RESPONSE_BYTES,
+        )
+        if http_status != 200 or len(raw) > _MAX_RESPONSE_BYTES:
+            cache.set_negative(url)
+            return stale_fallback
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        cache.set(url, data)
+        return data
+    except (json.JSONDecodeError, ValueError):
         cache.set_negative(url)
+        return stale_fallback
+    except (http.client.HTTPException, TimeoutError, ssl.SSLError, OSError):
+        cache.set_negative(url, ttl_sec=_TRANSIENT_NEGATIVE_TTL_SEC)
         return stale_fallback
 
 

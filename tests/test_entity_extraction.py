@@ -84,5 +84,31 @@ class EntityExtractionTests(unittest.TestCase):
         self.assertTrue(has_game_entity_signal("how do I parry", is_game=True))
 
 
+    def test_v107_query_patterns_and_spinoff_demotion(self):
+        cases = [
+            ("Does Silksong have a release date?", "silksong"),
+            ("Has GTA 6 come out yet?", "gta 6"),
+            ("Dota 2 player count", "dota 2"),
+            ("What changed in Dota 2 latest patch?", "dota 2"),
+            ("What is the price of Silksong?", "silksong"),
+            ("Is Hollow Knight Silksong deck verified?", "hollow knight silksong"),
+        ]
+        for query, expected in cases:
+            cands, matches_active = extract_candidate_titles(query, "Elden Ring", True)
+            self.assertFalse(matches_active, msg=query)
+            self.assertEqual(cands[0].lower(), expected, msg=query)
+
+        # Self-reference words ("steam deck") must not hijack active-game lookup
+        deck_cands, deck_active = extract_candidate_titles("Does Steam Deck support OLED HDR?", "Elden Ring", True)
+        self.assertTrue(deck_active)
+        self.assertEqual(deck_cands, ["Elden Ring"])
+
+        # Unrelated Steam spinoff subtitles must score below the 35 threshold
+        lol_spinoff = score_steam_store_candidate(
+            ["League of Legends"], "CONVERGENCE: A League of Legends Story", "app"
+        )
+        self.assertLess(lol_spinoff, 35.0)
+
+
 if __name__ == "__main__":
     unittest.main()

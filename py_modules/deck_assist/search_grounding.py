@@ -27,7 +27,8 @@ _TEMPORAL_PHRASES_RE = re.compile(
     r"""\b(?:
         latest | newest | most\s+recent | right\s+now | today | tonight |
         yesterday | this\s+week | this\s+month | this\s+year |
-        nowadays | as\s+of\s+now | up\s+to\s+date | 202[5-9]
+        nowadays | as\s+of\s+now | up\s+to\s+date | these\s+days |
+        since\s+202\d | 202[5-9] | 203\d
     )\b""",
     re.IGNORECASE | re.VERBOSE,
 )
@@ -52,6 +53,8 @@ _PATCH_META_RE = re.compile(
         nerf(?:ed|s|ing)? | buff(?:ed|s|ing)? | rework(?:ed|s)? |
         after\s+the\s+(?:new|latest|recent)\s+(?:patch|update|nerf|buff) |
         (?:new|latest|recent|next|last|day\s*one|1\.\d+)\s+patch |
+        (?:newest|latest)\s+(?:hero|character|champion|agent|weapon|map|boss|dlc|expansion) |
+        what\s+(?:did|has)\s+.{2,48}\s+(?:add|change|nerf|buff) |
         patch\s+(?:\d+(?:\.\d+)*|notes?|out|dropped|released|live|fix|changes?) |
         did\s+they\s+patch | was\s+.{1,30}\s+patched |
         tier\s*list | best\s+build\s+(?:right\s+now|currently|this\s+(?:patch|season))
@@ -78,10 +81,17 @@ _COMPAT_RELEASE_PRICE_RE = re.compile(
     r"""\b(?:
         release\s*date | released\s+on\s+steam | just\s+released | recently\s+released |
         (?:is|was)\s+.{1,48}\s+released |
+        (?:does|has|have)\s+.{1,48}\s+(?:have\s+a\s+release\s*date|come\s+out|released|launched) |
         when\s+(?:did|does|is|will)\s+.{1,50}\s+(?:come\s+out|release|launch|drop) |
         coming\s+out | out\s+yet |
-        protondb | proton\s*db | steam\s*deck\s+verified | steamos\s+3\.[7-9] |
+        protondb | proton\s*db | (?:deck|steam\s*deck)\s+verified |
+        verified\s+on\s+(?:steam\s*)?deck | (?:playable|verified)\s+on\s+(?:the\s+)?deck |
+        steamos\s+3\.[7-9] |
         how\s+much\s+(?:does|is)\s+.{1,40}\s+(?:cost|on\s+steam) |
+        price\s+of\s+.{2,48} |
+        (?:file\s*size|install\s*size|download\s*size|storage\s+(?:size|needed|required)) |
+        how\s+many\s+gb\s+(?:is|does) |
+        how\s+big\s+is\s+(?:the\s+(?:download|install|update|patch|game)|[a-z0-9][a-z0-9:'’&+\- ]{2,40}\s+(?:download|install|on\s+(?:steam|deck))) |
         on\s+sale(?:\s+on\s+steam)? | steam\s+sale |
         game\s*pass | ps\s*plus | playstation\s+plus |
         player\s*count | steam\s*charts | cross[\s-]?play | cross[\s-]?progression

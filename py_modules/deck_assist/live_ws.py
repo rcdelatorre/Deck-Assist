@@ -109,6 +109,48 @@ class LiveWsPool:
             except Exception:
                 pass
 
+    async def _open_ipv4_first_tls(
+        self,
+        timeout_sec: float,
+    ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        loop = asyncio.get_running_loop()
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM),
+            timeout=timeout_sec,
+        )
+        ordered = sorted(infos, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+        last_exc: Optional[BaseException] = None
+        for idx, (af, socktype, proto, _, sa) in enumerate(ordered[:4]):
+            raw_sock: Optional[socket.socket] = None
+            try:
+                raw_sock = socket.socket(af, socktype, proto)
+                raw_sock.setblocking(False)
+                per_addr_timeout = timeout_sec if idx == 0 else min(timeout_sec, 2.0)
+                await asyncio.wait_for(loop.sock_connect(raw_sock, sa), timeout=per_addr_timeout)
+                try:
+                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                except OSError:
+                    pass
+                return await asyncio.wait_for(
+                    asyncio.open_connection(
+                        sock=raw_sock,
+                        ssl=self._ssl_context,
+                        server_hostname=self.host,
+                    ),
+                    timeout=per_addr_timeout,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+        if last_exc is not None:
+            raise last_exc
+        raise OSError(f"Unable to resolve {self.host}:{self.port}")
+
     async def open_connection(self, timeout_sec: float = 3.5) -> Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
         api_key = self._get_api_key()
         if not api_key:
@@ -116,10 +158,7 @@ class LiveWsPool:
         ws_path = f"/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={urllib.parse.quote(api_key)}"
         writer: Optional[asyncio.StreamWriter] = None
         try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port, ssl=self._ssl_context),
-                timeout=timeout_sec,
-            )
+            reader, writer = await self._open_ipv4_first_tls(timeout_sec)
             sock = writer.get_extra_info("socket")
             if sock is not None:
                 try:

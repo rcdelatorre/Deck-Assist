@@ -47,6 +47,58 @@ def build_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX: Optional[ssl.SSLContext] = None
+
+
+def get_shared_ssl_context() -> ssl.SSLContext:
+    """Return a lazily initialized, thread-safe SSL context using SteamOS CA bundles."""
+    global _SHARED_SSL_CTX
+    with _SSL_CTX_LOCK:
+        if _SHARED_SSL_CTX is None:
+            _SHARED_SSL_CTX = build_ssl_context()
+        return _SHARED_SSL_CTX
+
+
+def connect_ipv4_first_socket(
+    host: str,
+    port: int = 443,
+    connect_timeout: float = 3.5,
+    io_timeout: float = 10.0,
+    ssl_context: Optional[ssl.SSLContext] = None,
+) -> ssl.SSLSocket:
+    """Open an IPv4-first TCP/TLS socket with explicit per-address connect timeouts."""
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    infos.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+    ctx = ssl_context or get_shared_ssl_context()
+    last_exc: Optional[BaseException] = None
+    for idx, (af, socktype, proto, _, sa) in enumerate(infos[:4]):
+        raw_sock: Optional[socket.socket] = None
+        try:
+            raw_sock = socket.socket(af, socktype, proto)
+            per_addr_timeout = connect_timeout if idx == 0 else min(connect_timeout, 2.5)
+            raw_sock.settimeout(per_addr_timeout)
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+            raw_sock.connect(sa)
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            tls_sock.settimeout(io_timeout)
+            return tls_sock
+        except Exception as exc:
+            last_exc = exc
+            if raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+    if last_exc is not None:
+        raise last_exc
+    raise OSError(f"Unable to resolve {host}:{port}")
+
+
 class _FastHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection with IPv4-first dual-stack TCP/TLS connect and explicit connect timeout."""
 
@@ -64,36 +116,14 @@ class _FastHTTPSConnection(http.client.HTTPSConnection):
         self._tls_ctx = context
 
     def connect(self) -> None:
-        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
-        infos.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
-        last_exc: Optional[BaseException] = None
-        for idx, (af, socktype, proto, _, sa) in enumerate(infos[:4]):
-            raw_sock = None
-            try:
-                raw_sock = socket.socket(af, socktype, proto)
-                per_addr_timeout = self._connect_timeout if idx == 0 else min(self._connect_timeout, 2.5)
-                raw_sock.settimeout(per_addr_timeout)
-                try:
-                    raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                    raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                except OSError:
-                    pass
-                raw_sock.connect(sa)
-                ctx = self._tls_ctx or getattr(self, "_context", None) or ssl.create_default_context()
-                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
-                tls_sock.settimeout(self._io_timeout)
-                self.sock = tls_sock
-                return
-            except Exception as exc:
-                last_exc = exc
-                if raw_sock is not None:
-                    try:
-                        raw_sock.close()
-                    except OSError:
-                        pass
-        if last_exc is not None:
-            raise last_exc
-        raise OSError(f"Unable to resolve {self.host}:{self.port}")
+        ctx = self._tls_ctx or getattr(self, "_context", None) or get_shared_ssl_context()
+        self.sock = connect_ipv4_first_socket(
+            self.host,
+            self.port,
+            connect_timeout=self._connect_timeout,
+            io_timeout=self._io_timeout,
+            ssl_context=ctx,
+        )
 
 
 class PooledHttpsTransport:
@@ -102,10 +132,15 @@ class PooledHttpsTransport:
     POOL_IDLE_TTL_SEC = float(GEMINI_CONFIG["timeouts"]["poolIdleTtlSec"])
     POOL_MAX_SIZE = 6
 
-    def __init__(self, host: str = "generativelanguage.googleapis.com", port: int = 443):
+    def __init__(
+        self,
+        host: str = "generativelanguage.googleapis.com",
+        port: int = 443,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ):
         self.api_host = host
         self.api_port = int(port)
-        self.ssl_context = build_ssl_context()
+        self.ssl_context = ssl_context or get_shared_ssl_context()
         self._lock = threading.Lock()
         self._idle_conns: List[Tuple[_FastHTTPSConnection, float]] = []
 
@@ -469,3 +504,48 @@ class PooledHttpsTransport:
                     continue
                 raise
         raise RuntimeError("HTTPS keep-alive request failed")
+
+    def get_bytes(
+        self,
+        path_and_query: str,
+        headers: Optional[Dict[str, str]] = None,
+        timeout_sec: float = 2.4,
+        max_bytes: int = 256 * 1024,
+    ) -> Tuple[int, bytes]:
+        """Perform a pooled, size-bounded HTTPS GET with single stale-socket retry."""
+        req_headers = {"Connection": "keep-alive"}
+        if headers:
+            req_headers.update(headers)
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        for attempt in range(2):
+            rem = deadline - time.monotonic()
+            if rem <= 0.15:
+                raise TimeoutError("HTTPS GET timed out")
+            conn: Optional[_FastHTTPSConnection] = None
+            used_pooled = False
+            try:
+                conn, used_pooled = self.acquire(
+                    rem,
+                    connect_timeout_sec=min(2.0, max(0.6, rem * 0.75)),
+                    force_fresh=(attempt > 0),
+                )
+                if conn.sock is not None:
+                    conn.sock.settimeout(max(0.25, deadline - time.monotonic()))
+                conn.request("GET", path_and_query, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read(max_bytes + 1)
+                if resp.status == 200 and len(raw) <= max_bytes and resp.isclosed():
+                    self.release(conn)
+                else:
+                    self._close_conn_quiet(conn)
+                return (resp.status, raw)
+            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
+                self._close_conn_quiet(conn)
+                is_immediate_drop = isinstance(
+                    exc, (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)
+                )
+                if attempt == 0 and (used_pooled or is_immediate_drop) and (deadline - time.monotonic()) > 0.6:
+                    continue
+                raise
+        raise RuntimeError("HTTPS GET failed")
+

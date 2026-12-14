@@ -48,7 +48,9 @@ def build_open_web_query(question: str, game_title: str = "", is_game: bool = Tr
         return game_title.strip()[:80] if is_game and game_title.strip() else ""
     if is_game and game_title.strip():
         active_lower = game_title.strip().lower()
-        if active_lower not in cleaned.lower() and len(cleaned.split()) <= 4:
+        candidates, matches_active = extract_candidate_titles(question, game_title, is_game)
+        has_explicit_other_game = (not matches_active) and bool(candidates)
+        if not has_explicit_other_game and active_lower not in cleaned.lower() and len(cleaned.split()) <= 4:
             if any(tok in cleaned.lower() for tok in ("patch", "dlc", "sequel", "director", "composer", "release", "studio")):
                 return f"{game_title.strip()} {cleaned}"[:120]
     return cleaned[:120]

@@ -37,14 +37,14 @@ _QUERY_STOPWORDS = frozenset({
 _NON_SEQUEL_WORDS = frozenset({"season", "episode", "chapter", "part", "act", "patch", "update", "steamos", "ios", "windows"})
 
 _TAIL_CUT_RE = re.compile(
-    r"\s+(?:on\s+steam(?:\s+deck)?|on\s+(?:the\s+)?(?:steam\s*)?deck|patch(?:\s*notes?)?|update(?:\s*notes?)?|hotfix(?:es)?|changelog|release(?:\s*date|d)?|come\s+out|coming\s+out|launch(?:ed|ing)?|drop(?:ped)?|price|cost|on\s+sale|discount|protondb|rating|reviews?|metacritic|servers?|server\s+status|player\s*count|concurrent\s+players|steam\s*charts|official|fan[\s-]?made|worth\s+it|verified|playable|compatible)\b.*$",
+    r"\s+(?:on\s+steam(?:\s+deck)?|on\s+(?:the\s+)?(?:steam\s*)?deck|(?:latest|newest)\s+(?:patch|update|hero|character|champion|agent|dlc)|patch(?:\s*notes?)?|update(?:\s*notes?)?|hotfix(?:es)?|changelog|have\s+a\s+release(?:\s*date)?|releas(?:ing|e(?:\s*date)?|ed)|come\s+out|coming\s+out|launch(?:ed|ing)?|drop(?:ped)?|get\s+patched|price|cost|on\s+sale|discount|protondb|deck(?:\s+verified)?|rating|reviews?|metacritic|servers?|server\s+status|player\s*count|concurrent\s+players|steam\s*charts|tier\s*list|meta|file\s*size|install\s*size|download\s*size|storage(?:\s*(?:size|needed|required))?|official|fan[\s-]?made|worth\s+it|verified|playable|compatible)\b.*$",
     re.IGNORECASE,
 )
 
 _MEDIA_SUFFIX_RE = re.compile(r"(?:\s+(?:video\s+game|pc\s+game|steam\s+game|game|title|series|franchise))+$", re.IGNORECASE)
 
 _LEADING_NOISE_RE = re.compile(
-    r"^(?:the\s+(?:latest|newest|current|recent)\s+|(?:latest|newest|current|recent)\s+|(?:tell\s+me\s+about|info(?:rmation)?\s+(?:on|about)|what(?:'s|\s+is|\s+are)|who\s+(?:made|developed|published)|when\s+(?:did|does|is|will)|how\s+much\s+(?:is|does)|check|search\s+for|look\s+up)\s+)+",
+    r"^(?:the\s+(?:latest|newest|current|recent)\s+|(?:latest|newest|current|recent)\s+|(?:tell\s+me\s+about|info(?:rmation)?\s+(?:on|about)|what\s+changed\s+in|what(?:'s|\s+is)\s+new\s+in|what(?:'s|\s+is|\s+are)|who\s+(?:made|developed|published)|when\s+(?:did|does|is|will)|how\s+much\s+(?:is|does)|(?:price|cost|player\s*count|status|release\s*date|file\s*size|install\s*size|download\s*size)\s+(?:of|for)|does|has|have|did|can|will|is|are|was|were|check|search\s+for|look\s+up)\s+)+",
     re.IGNORECASE,
 )
 
@@ -58,13 +58,39 @@ _ANCHOR_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
+        r"\b(?:what\s+changed|what(?:'s|\s+is)\s+new)\s+(?:in|with)\s+([a-z0-9][a-z0-9:'’&+\- ]{1,56})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:price|cost|player\s*count|steam\s*charts|release\s*date|status|patch(?:\s*notes?)?|file\s*size|install\s*size|download\s*size)\s+(?:of|for)\s+([a-z0-9][a-z0-9:'’&+\- ]{1,56})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:does|has|have|did|can|will)\s+([a-z0-9][a-z0-9:'’&+\- ]{1,56}?)\s+(?:have|get|release|released|come\s+out|work|run|cost|support|require|on\s+(?:steam|deck))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^([a-z0-9][a-z0-9:'’&+\- ]{1,50}?)\s+(?:player\s*count|release\s*date|patch(?:\s*notes?)?|protondb|price|server\s*status|steam\s*charts|deck\s+verified|file\s*size|install\s*size)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"\b(?:what\s+is|what's|who\s+(?:made|developed|published)|when\s+(?:did|does|is|will)|how\s+much\s+(?:is|does)|is|are)\s+([a-z0-9][a-z0-9:'’&+\- ]{1,56})",
         re.IGNORECASE,
     ),
 )
 
+_SELF_REF_TITLES = frozenset({
+    "steam deck", "the deck", "my deck", "deck", "this game", "the game",
+    "it", "this", "that", "my screen", "the screen", "screen", "steam", "steamos",
+})
+
 _LOW_PRIORITY_APP_RE = re.compile(
     r"\b(?:demo|soundtrack|ost|artbook|upgrade\s+pack|season\s+pass|character\s+customization|dlc|episode\s+\d+|wallpaper)\b",
+    re.IGNORECASE,
+)
+
+_SPINOFF_SUBTITLE_RE = re.compile(
+    r"\b(?:a\s+.+\s+story|companion|dedicated\s+server|mod\s+tools|sdk|benchmark)\b",
     re.IGNORECASE,
 )
 
@@ -148,9 +174,10 @@ def extract_candidate_titles(
 
     def _add_candidate(raw_cand: str) -> None:
         cleaned = _clean_candidate_span(raw_cand)
-        if not cleaned or not _meaningful_tokens(cleaned):
+        cleaned_norm = normalize_for_match(cleaned)
+        if not cleaned or not cleaned_norm or cleaned_norm in _SELF_REF_TITLES or not _meaningful_tokens(cleaned):
             return
-        if active_norm and normalize_for_match(cleaned) == active_norm:
+        if active_norm and cleaned_norm == active_norm:
             return
         if cleaned.lower() not in [c.lower() for c in candidates]:
             candidates.append(cleaned)
@@ -214,6 +241,18 @@ def score_steam_store_candidate(
     item_markers = set(extract_sequel_markers(item_name))
     best_score = -100.0
 
+    split_match = re.search(r"[:]|(?:\s-\s)", item_name)
+    head_tokens = (
+        set(_meaningful_tokens(item_name[: split_match.start()].strip()))
+        if split_match and split_match.start() > 0
+        else None
+    )
+    tail_norm = (
+        normalize_for_match(item_name[split_match.end() :].strip(" -"))
+        if split_match and split_match.start() > 0
+        else ""
+    )
+
     for cand in query_candidates:
         cand_norm = normalize_for_match(cand)
         cand_tokens = set(_meaningful_tokens(cand))
@@ -245,6 +284,10 @@ def score_steam_store_candidate(
 
         if _LOW_PRIORITY_APP_RE.search(item_name) and not _LOW_PRIORITY_APP_RE.search(cand):
             score -= 55.0
+        if _SPINOFF_SUBTITLE_RE.search(item_name) and not _SPINOFF_SUBTITLE_RE.search(cand):
+            score -= 50.0
+        elif head_tokens and not (cand_tokens & head_tokens) and cand_norm != tail_norm:
+            score -= 50.0
 
         if score > best_score:
             best_score = score

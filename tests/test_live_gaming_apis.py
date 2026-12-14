@@ -285,6 +285,68 @@ class LiveGamingApisTests(unittest.TestCase):
         )
         self.assertEqual(len(warmed_urls), 4)  # Steam News (official + fallback), Store, ProtonDB
 
+    def test_v107_news_recency_isolation_and_transient_negative_ttl(self):
+        # 1. Release/newest-hero intent without "game" keyword, while ignoring TV anime seasons
+        self.assertTrue(detect_live_gaming_intent("Is Attack on Titan 3 released?", is_game=False)["store"])
+        self.assertFalse(detect_live_gaming_intent("Is Attack on Titan season 3 released?", is_game=False)["store"])
+        self.assertTrue(detect_live_gaming_intent("What is the newest hero in Dota 2?", is_game=False)["news"])
+
+        # 2. Stale >60d patchnotes item must NOT outrank a fresh update, and stale announcements trigger fallback feed
+        now_ts = int(time.time())
+        seen_urls = []
+
+        def stale_news_fetch(url: str):
+            seen_urls.append(url)
+            if "feeds=steam_community_announcements" in url:
+                return {
+                    "appnews": {
+                        "newsitems": [
+                            {
+                                "title": "Old Balance Patch",
+                                "contents": "Old changelog body.",
+                                "date": now_ts - (95 * 86400),
+                                "tags": ["patchnotes"],
+                            }
+                        ]
+                    }
+                }
+            if "GetNewsForApp" in url:
+                return {
+                    "appnews": {
+                        "newsitems": [
+                            {
+                                "title": "7.42a Update",
+                                "contents": "New hero and map changes.",
+                                "date": now_ts - (2 * 86400),
+                                "tags": [],
+                            }
+                        ]
+                    }
+                }
+            return None
+
+        merged_news = fetch_steam_news(570, fetch_fn=stale_news_fetch, prioritize_patches=True, question="latest patch") or ""
+        self.assertEqual(len(seen_urls), 2)
+        self.assertTrue(merged_news.splitlines()[1].startswith("- ["))
+        self.assertIn("7.42a Update", merged_news.splitlines()[1])
+
+        # 3. Unresolved external game query must never poison lookup with active_app_id
+        poison_ctx = fetch_live_gaming_context(
+            "Does Silksong have a release date?",
+            game_title="Elden Ring",
+            active_app_id=1245620,
+            is_game=True,
+            fetch_fn=lambda url: {"items": []} if "storesearch" in url else {"unexpected": True},
+        )
+        self.assertEqual(poison_ctx["contextBlock"], "")
+
+        # 4. Short custom negative TTL expires rapidly for transient Wi-Fi drops
+        short_cache = TtlCache(ttl_sec=60.0, max_entries=4, negative_ttl_sec=45.0)
+        short_cache.set_negative("blip", ttl_sec=0.05)
+        self.assertEqual(short_cache.lookup("blip")[0], "neg")
+        time.sleep(0.08)
+        self.assertEqual(short_cache.lookup("blip")[0], "miss")
+
 
 if __name__ == "__main__":
     unittest.main()

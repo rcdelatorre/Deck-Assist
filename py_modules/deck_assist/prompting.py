@@ -266,7 +266,12 @@ def _build_context_routing(
     )
 
 
-def _build_search_rule(has_live_context: bool, search_enabled: bool, allow_search_retry: bool) -> str:
+def _build_search_rule(
+    has_live_context: bool,
+    search_enabled: bool,
+    allow_search_retry: bool,
+    search_unavailable: bool = False,
+) -> str:
     if has_live_context:
         return (
             "LIVE PUBLIC API DATA ATTACHED: Ground your answer strictly in the verified Steam, ProtonDB, "
@@ -274,6 +279,13 @@ def _build_search_rule(has_live_context: bool, search_enabled: bool, allow_searc
             "attached facts, and do not include raw URLs in the tip. If Steam News confirms a newer patch exists "
             "after your training data without detailing the specific recipe, stat, or change asked about, cite the "
             "current patch version and clearly note that the exact detail was not verified in the patch summary."
+        )
+    if search_unavailable:
+        return (
+            "LIVE WEB LOOKUP UNAVAILABLE OR UNVERIFIED: Live public APIs returned no verified current data for "
+            "this question. Do NOT guess or invent post-cutoff patch versions, release dates, current prices, or "
+            "recent changes from outdated memory. If an answer depends on recent/mutable facts beyond your knowledge "
+            "cutoff, clearly note that live verification was unavailable instead of stating unverified numbers as fact."
         )
     if search_enabled and allow_search_retry:
         return (
@@ -297,6 +309,7 @@ def build_system_instruction(
     allow_screen_retry: bool = False,
     allow_search_retry: bool = False,
     has_live_context: bool = False,
+    search_unavailable: bool = False,
 ) -> str:
     from .steam_context import format_telemetry_lines, is_non_game_title
 
@@ -313,7 +326,12 @@ def build_system_instruction(
     context_routing = _build_context_routing(
         has_active_game, game_title, scene_context, telemetry_lines, vision_line
     )
-    search_rule = _build_search_rule(has_live_context, search_enabled, allow_search_retry)
+    search_rule = _build_search_rule(
+        has_live_context,
+        search_enabled,
+        allow_search_retry,
+        search_unavailable=search_unavailable,
+    )
     today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     lines = [

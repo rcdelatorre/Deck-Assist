@@ -25,6 +25,7 @@ from .live_gaming_apis import prewarm_active_game_cache
 from .live_ws import LiveWsPool
 from .native_capture import NativeCaptureRunner, cancel_task_safely
 from .qa_pipeline import (
+    escalate_search_from_existing_tip,
     prepare_audio_for_stt,
     run_multimodal_voice_qa_turn,
     run_text_qa_turn,
@@ -652,7 +653,7 @@ class VoiceSessionController:
                     vision_enabled=vision_enabled,
                     allow_screen_retry=allow_screen_retry,
                     schema=TIP_RESPONSE_SCHEMA,
-                    total_budget_sec=12.0,
+                    total_budget_sec=16.0,
                     on_status=_on_status,
                 )
                 if needs_retry:
@@ -694,24 +695,30 @@ class VoiceSessionController:
                 self._voice_thinking_status = ""
                 return {"ok": True, "needs_screen_retry": True, "transcript": cleaned_mm}
             search_enabled = bool(self._settings.data.get("search_grounding_enabled", True))
-            if search_enabled and tip_data_mm.get("needsWebSearch") and cleaned_mm:
+            should_escalate_search = (
+                search_enabled
+                and bool(cleaned_mm)
+                and (
+                    bool(tip_data_mm.get("needsWebSearch"))
+                    or should_use_web_search(cleaned_mm, is_game=bool(ctx["is_game"]), search_enabled=True)
+                )
+            )
+            if should_escalate_search:
                 self._retry.transcript = cleaned_mm
-                tip_data_mm, _ = await run_text_qa_turn(
+                tip_data_mm = await escalate_search_from_existing_tip(
                     gemini=self._gemini,
                     settings_data=self._settings.data,
                     history=self._history,
                     ctx=ctx,
                     question_text=cleaned_mm,
+                    existing_tip=tip_data_mm,
                     scene_context=scene_context,
                     shot_b64=shot_b64,
                     shot_mime=shot_mime,
                     vision_enabled=vision_enabled,
-                    allow_screen_retry=False,
                     schema=TIP_RESPONSE_SCHEMA,
-                    total_budget_sec=12.0,
-                    force_search=True,
+                    total_budget_sec=16.0,
                     prefer_game_news=bool(ctx["is_game"]),
-                    allow_search_retry=False,
                     on_status=_on_status,
                 )
             self._retry.clear()
@@ -862,7 +869,7 @@ class VoiceSessionController:
                     vision_enabled=vision_enabled,
                     allow_screen_retry=False,
                     schema=TIP_RESPONSE_SCHEMA,
-                    total_budget_sec=9.5,
+                    total_budget_sec=16.0,
                 )
                 self._record_tip_success(tip_data, cleaned)
                 return {"ok": True, "transcript": cleaned, "tipData": tip_data}
@@ -891,6 +898,32 @@ class VoiceSessionController:
                 self._voice_last_error = "No clear speech detected. Speak closer to the mic or raise sensitivity."
                 self._voice_seq += 1
                 return {"error": self._voice_last_error}
+
+            search_enabled = bool(self._settings.data.get("search_grounding_enabled", True))
+            should_escalate_search = (
+                search_enabled
+                and bool(cleaned_mm)
+                and (
+                    bool(tip_data_mm.get("needsWebSearch"))
+                    or should_use_web_search(cleaned_mm, is_game=bool(ctx["is_game"]), search_enabled=True)
+                )
+            )
+            if should_escalate_search:
+                tip_data_mm = await escalate_search_from_existing_tip(
+                    gemini=self._gemini,
+                    settings_data=self._settings.data,
+                    history=self._history,
+                    ctx=ctx,
+                    question_text=cleaned_mm,
+                    existing_tip=tip_data_mm,
+                    scene_context=scene_context,
+                    shot_b64=shot_b64,
+                    shot_mime=shot_mime,
+                    vision_enabled=vision_enabled,
+                    schema=TIP_RESPONSE_SCHEMA,
+                    total_budget_sec=16.0,
+                    prefer_game_news=bool(ctx["is_game"]),
+                )
 
             self._record_tip_success(tip_data_mm, cleaned_mm)
             return {"ok": True, "transcript": cleaned_mm, "tipData": tip_data_mm}

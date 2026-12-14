@@ -11,6 +11,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.7] - 2026-12-14
+
+### Fixed
+- **Plugin vs. Web Preview Grounding Parity & IPv4-First Public API Pooling (`http_pool.py`, `public_http.py`, `live_ws.py`)**:
+  - Switched public Steam, ProtonDB, Wikipedia, and Hacker News HTTPS lookups to persistent IPv4-first keep-alive connection pooling sharing the hardened SteamOS CA trust bundle (`get_shared_ssl_context`, `connect_ipv4_first_socket`), eliminating silent TLS/IPv6 failures on Steam Deck Gaming Mode.
+  - Added IPv4-first socket dialing to Gemini Live WebSocket STT (`live_ws.py`), reduced transient network failure negative-cache TTL to `6s`, and added secondary REST STT model fallback in `transcribe_audio_clip`.
+- **Voice Fallback Search Escalation & Unverified Lookup Disclosure (`qa_pipeline.py`, `voice_session.py`, `prompting.py`, `server/liveSearchPipeline.ts`)**:
+  - Escalated multimodal voice fallback answers through live web/gaming API grounding whenever `should_use_web_search` detects a live query (matching the web preview pipeline) with a `16s` search retry budget.
+  - Added explicit `searchUnavailable` prompt guardrails and `searchNote` UI disclosure whenever live APIs return empty or are unreachable so Gemini will not present outdated training facts as current.
+- **Title Disambiguation, Steam News Recency & Active-Game Isolation (`entity_extraction.py`, `live_gaming_apis.py`, `open_web_apis.py`, `shared/promptGating.ts`)**:
+  - Expanded candidate title extraction (`Does ... have`, `Has ... come out`, `price of ...`, `What changed in ...`, `<title> player count`, `deck verified`), blocked Steam spinoff/companion subtitle false positives, and prevented unrelated game queries from falling back to the active Steam AppID or prepending the active title.
+  - Penalized >60-day-old `patchnotes` tags in `fetch_steam_news` and added unfiltered `GetNewsForApp` fallback when official announcements are stale, while expanding Stage-A triggers for Deck Verified status, file/install size, and newest heroes/characters.
+- **Default Settings & Structured Step Formatting Alignment (`settings_store.py`)**:
+  - Aligned plugin default `mic_sensitivity` (`75`) and `spoiler_policy` (`"balanced"`) with the Web Preview simulator presets.
+
+---
+
 ## [1.0.6] - 2026-12-13
 
 ### Added

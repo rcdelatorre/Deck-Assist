@@ -66,6 +66,11 @@ class SearchGroundingTests(unittest.TestCase):
             "when did attack on titan 3 release?",
             "who developed attack on titan 3?",
             "is attack on titan 3 official or fan made?",
+            "Is Hollow Knight Silksong deck verified?",
+            "What is the install size of Elden Ring?",
+            "What is the newest hero in Dota 2?",
+            "Has GTA 6 come out yet?",
+            "What is the price of Silksong?",
         ]
         for q in positives:
             self.assertTrue(should_use_web_search(q, is_game=True, search_enabled=True), msg=f"Expected True: {q}")
@@ -262,7 +267,24 @@ class SearchGroundingTests(unittest.TestCase):
                 )
             self.assertEqual(len(client_b_empty_stub.calls), 2)
             self.assertFalse(tip_b_stub["usedSearch"])
+            self.assertIn("LIVE WEB LOOKUP UNAVAILABLE", client_b_empty_stub.calls[1]["sys_instr"])
+            self.assertTrue(tip_b_stub.get("searchNote"))
             self.assertIn("Balatro", tip_b_stub["tip"])
+
+            # 6. Stage A empty context sets searchUnavailable rule and searchNote disclosure
+            client_a_empty = RecordingGeminiClient(
+                [
+                    (json.dumps({"title": "Unverified", "tip": "Cannot verify latest patch right now.", "actionCue": "Check Steam", "category": "Answer", "contextScope": "game", "needsScreen": False}), {}),
+                ]
+            )
+            with patch("deck_assist.qa_pipeline.gather_free_live_context", return_value={"contextBlock": "", "sources": []}):
+                tip_a_empty, _ = asyncio.run(
+                    run_text_qa_turn(client_a_empty, store.data, history, ctx, "What is the latest patch for Dota 2?")
+                )
+            self.assertEqual(len(client_a_empty.calls), 1)
+            self.assertFalse(tip_a_empty["usedSearch"])
+            self.assertIn("LIVE WEB LOOKUP UNAVAILABLE", client_a_empty.calls[0]["sys_instr"])
+            self.assertTrue(tip_a_empty.get("searchNote"))
         finally:
             tmpdir.cleanup()
 

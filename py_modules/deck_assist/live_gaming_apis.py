@@ -35,6 +35,8 @@ _NEWS_RE = re.compile(
     r"""\b(?:
         patch(?:\s*notes?)? | hotfix(?:es)? | changelog | update\s*notes? |
         latest\s+(?:patch|update|news) |
+        (?:newest|latest)\s+(?:hero|character|champion|agent|weapon|map|boss|dlc|expansion) |
+        what\s+(?:did|has)\s+.{2,48}\s+(?:add|change|nerf|buff) |
         nerf(?:ed|s|ing)? | buff(?:ed|s|ing)? | rework(?:ed|s)? |
         server\s*status | maintenance | outage |
         current\s+meta | meta\s+(?:build|loadout|hero|weapon|tier) |
@@ -46,8 +48,11 @@ _STORE_RE = re.compile(
     r"""\b(?:
         price | cost | how\s+much | on\s+sale | discount | steam\s+sale | free\s+to\s+play |
         release\s*date | released |
+        (?:does|has|have)\s+.{1,48}\s+(?:have\s+a\s+release\s*date|come\s+out|released|launched) |
         when\s+(?:did|does|is|will)\s+.{1,48}\s+(?:come\s+out|release|launch|drop) |
-        coming\s+out | out\s+yet | metacritic | reviews? |
+        coming\s+out | out\s+yet |
+        file\s*size | install\s*size | download\s*size | storage\s+(?:size|needed|required) |
+        metacritic | reviews? |
         tell\s+me\s+about | what\s+is\s+.{2,48} |
         who\s+(?:made|developed|published) | official | fan[\s-]?made |
         worth\s+(?:it|buying|playing)
@@ -73,6 +78,7 @@ _NEWS_QUERY_STOPWORDS = frozenset({
     "update", "updates", "game", "games", "meta", "tier", "list", "best", "build", "tell",
     "about", "mean", "need", "craft", "make", "get", "have", "any", "into",
 })
+_NON_GAME_MEDIA_RE = re.compile(r"\b(?:season\s+\d+|episode|anime|manga|movie|film|tv\s+show)\b", re.IGNORECASE)
 
 _CACHE = TtlCache()
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gaming-api")
@@ -92,10 +98,23 @@ def detect_live_gaming_intent(question: str, is_game: bool = True) -> Dict[str, 
     """Identify which public gaming API categories match a user question."""
     q = " ".join(str(question or "").split())
     has_game_sig = has_game_entity_signal(q, is_game=is_game)
-    store_hit = bool(_STORE_RE.search(q)) and (
-        has_game_sig
-        or bool(re.search(r"\b(?:price|cost|on\s+sale|discount|steam\s+sale|release\s*date|metacritic)\b", q, re.IGNORECASE))
+    store_strong_signal = bool(
+        re.search(
+            r"\b(?:price|cost|on\s+sale|discount|steam\s+sale|release\s*date|metacritic|file\s*size|install\s*size|download\s*size)\b",
+            q,
+            re.IGNORECASE,
+        )
+    ) or (
+        not _NON_GAME_MEDIA_RE.search(q)
+        and bool(
+            re.search(
+                r"\b(?:(?:is|was|has)\s+.{1,48}\s+(?:released|come\s+out|out\s+yet)|(?:does|has|have)\s+.{1,48}\s+have\s+a\s+release\s*date|coming\s+out|out\s+yet)\b",
+                q,
+                re.IGNORECASE,
+            )
+        )
     )
+    store_hit = bool(_STORE_RE.search(q)) and (has_game_sig or store_strong_signal)
     return {
         "proton": bool(_PROTON_RE.search(q)),
         "news": bool(_NEWS_RE.search(q)),
@@ -234,36 +253,71 @@ def fetch_steam_news(
         f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/"
         f"?appid={int(app_id)}&count=12&maxlength=4000&feeds=steam_community_announcements"
     )
-    data = fetch_fn(base)
-    items = ((data or {}).get("appnews") or {}).get("newsitems") if isinstance(data, dict) else None
-    if not items:
-        fallback_url = f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={int(app_id)}&count=6&maxlength=1200"
-        data = fetch_fn(fallback_url)
-        items = ((data or {}).get("appnews") or {}).get("newsitems") if isinstance(data, dict) else None
-    if not isinstance(items, list) or not items:
-        return None
+    official_data = fetch_fn(base)
+    raw_official = ((official_data or {}).get("appnews") or {}).get("newsitems") if isinstance(official_data, dict) else None
+    official_items = list(raw_official) if isinstance(raw_official, list) else []
 
-    valid_items = [it for it in items if isinstance(it, dict) and str(it.get("title") or "").strip()]
+    newest_official_ts = max(
+        (float(it.get("date") or 0) for it in official_items if isinstance(it, dict)),
+        default=0.0,
+    )
+    is_official_stale = (not official_items) or (
+        newest_official_ts > 0 and (time.time() - newest_official_ts) > 60 * 86400
+    )
+
+    merged_items: List[Any] = list(official_items)
+    if is_official_stale:
+        fallback_url = f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={int(app_id)}&count=6&maxlength=1200"
+        fallback_data = fetch_fn(fallback_url)
+        raw_fallback = (
+            ((fallback_data or {}).get("appnews") or {}).get("newsitems")
+            if isinstance(fallback_data, dict)
+            else None
+        )
+        fallback_items = list(raw_fallback) if isinstance(raw_fallback, list) else []
+        if not official_items:
+            merged_items = fallback_items
+        elif fallback_items:
+            seen_keys = {
+                clean_snippet(str(it.get("title") or ""), 90).lower()
+                for it in official_items
+                if isinstance(it, dict) and str(it.get("title") or "").strip()
+            }
+            for item in fallback_items:
+                if not isinstance(item, dict):
+                    continue
+                ts = float(item.get("date") or 0)
+                key = clean_snippet(str(item.get("title") or ""), 90).lower()
+                if ts > newest_official_ts and key and key not in seen_keys:
+                    seen_keys.add(key)
+                    merged_items.append(item)
+
+    valid_items = [it for it in merged_items if isinstance(it, dict) and str(it.get("title") or "").strip()]
     if not valid_items:
         return None
+
+    by_date_desc = sorted(valid_items, key=lambda it: float(it.get("date") or 0), reverse=True)
+    newest_ts = float(by_date_desc[0].get("date") or 0)
 
     if prioritize_patches:
         def _patch_rank(item: Dict[str, Any]) -> Tuple[int, float]:
             tags = [str(t).lower() for t in (item.get("tags") or [])]
             title = clean_snippet(str(item.get("title") or ""), 120)
+            ts = float(item.get("date") or 0)
             score = 0
             if "patchnotes" in tags:
                 score += 20
             if _PATCH_TITLE_RE.search(title):
                 score += 15
-            ts = float(item.get("date") or 0)
+            if newest_ts > 0 and ts > 0 and (newest_ts - ts) > 60 * 86400:
+                score -= 25
             return (score, ts)
 
         ranked_patches = sorted(valid_items, key=_patch_rank, reverse=True)
         chosen: List[Dict[str, Any]] = []
         seen_titles = set()
         # Keep top patch-relevant items plus newest headline if distinct
-        for candidate in ranked_patches[:2] + valid_items[:2]:
+        for candidate in ranked_patches[:2] + by_date_desc[:2]:
             key = clean_snippet(str(candidate.get("title") or ""), 90).lower()
             if key and key not in seen_titles:
                 seen_titles.add(key)
@@ -273,10 +327,9 @@ def fetch_steam_news(
         selected = sorted(chosen, key=lambda it: float(it.get("date") or 0), reverse=True)
         top_item = ranked_patches[0]
     else:
-        selected = valid_items[:2]
+        selected = by_date_desc[:2]
         top_item = selected[0] if selected else None
 
-    newest_ts = max((float(it.get("date") or 0) for it in valid_items), default=0.0)
     header = "Steam News:"
     if newest_ts > 0:
         age_days = max(0, int((time.time() - newest_ts) // 86400))
@@ -402,7 +455,10 @@ def fetch_live_gaming_context(
     candidates, matches_active = extract_candidate_titles(question, game_title, is_game)
     resolved_app_id = int(active_app_id or 0) if matches_active and int(active_app_id or 0) > 0 else 0
     resolved_name = candidates[0] if candidates else ""
-    explicit_other_game = bool(re.search(r"\b(?:for|about|regarding)\s+[a-z0-9]", question, re.IGNORECASE))
+    explicit_other_game = (
+        (not matches_active and bool(candidates))
+        or bool(re.search(r"\b(?:for|about|regarding)\s+[a-z0-9]", question, re.IGNORECASE))
+    )
 
     if resolved_app_id <= 0 and force_news and is_game and int(active_app_id or 0) > 0 and not explicit_other_game:
         resolved_app_id = int(active_app_id)
