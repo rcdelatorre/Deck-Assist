@@ -2,13 +2,14 @@ import React from "react";
 import { Focusable } from "@decky/ui";
 import type { ActiveGameInfo, TipData, VoiceState } from "../types";
 import { formatTipBlocks } from "../utils/tipFormatting";
-import { GeminiStarSvg } from "./Icons";
+import { DeckAssistLogoSvg } from "./Icons";
 
 export interface ResponseCardProps {
   responseBoxRef: React.Ref<HTMLDivElement>;
   voiceState: VoiceState;
   voiceBackend: string;
   hasApiKey: boolean;
+  activeProviderLabel?: string;
   screenVisionEnabled: boolean;
   activeGame: ActiveGameInfo;
   micLevel: number;
@@ -31,6 +32,7 @@ export function ResponseCard({
   voiceState,
   voiceBackend,
   hasApiKey,
+  activeProviderLabel = "Gemini",
   screenVisionEnabled,
   activeGame,
   micLevel,
@@ -57,13 +59,14 @@ export function ResponseCard({
     ? "1px solid rgba(56, 189, 248, 0.30)"
     : "1px solid rgba(148, 163, 184, 0.20)";
 
+  const providerSuffix = responseTip?.providerLabel ? ` · ${responseTip.providerLabel}` : "";
   const contextBannerText =
     responseTip && voiceState === "idle"
       ? responseTip.contextScope === "general"
         ? activeGame.is_game
-          ? `General answer · Active game: ${responseTip.gameTitle || activeGame.title}${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
-          : `General answer · SteamOS Home${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
-        : `Context: ${responseTip.gameTitle || activeGame.title}${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
+          ? `General answer · Active game: ${responseTip.gameTitle || activeGame.title}${providerSuffix}${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
+          : `General answer · SteamOS Home${providerSuffix}${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
+        : `Context: ${responseTip.gameTitle || activeGame.title}${providerSuffix}${responseTip.usedVision ? " · Vision" : ""}${responseTip.usedSearch ? " · Web" : ""}`
       : activeGame.is_game
       ? `Game context: ${activeGame.title}${
           typeof activeGame.playtimeHours === "number" ? ` · ${activeGame.playtimeHours.toFixed(1)}h` : ""
@@ -134,7 +137,7 @@ export function ResponseCard({
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
           <span style={{ color: voiceState === "thinking" ? "#FBBF24" : "#38BDF8", display: "flex", flexShrink: 0 }}>
-            <GeminiStarSvg size={14} />
+            <DeckAssistLogoSvg size={14} />
           </span>
           <span
             style={{
@@ -292,7 +295,8 @@ export function ResponseCard({
               </div>
             )}
             <div style={{ fontSize: 12, lineHeight: 1.5, color: "#FDE68A" }}>
-              {thinkingStatus || (pendingTranscript ? "Fetching Gemini response..." : "Transcribing audio...")}
+              {thinkingStatus ||
+                (pendingTranscript ? `Fetching ${activeProviderLabel} response...` : "Transcribing audio...")}
             </div>
           </div>
         ) : responseTip ? (
@@ -310,6 +314,23 @@ export function ResponseCard({
                 }}
               >
                 <span style={{ color: "#94A3B8" }}>You asked: </span>“{responseTip.transcript}”
+              </div>
+            )}
+
+            {responseTip.fallbackNote && (
+              <div
+                style={{
+                  background: "rgba(120, 53, 15, 0.34)",
+                  border: "1px solid rgba(251, 191, 36, 0.40)",
+                  borderRadius: 7,
+                  padding: "6px 9px",
+                  fontSize: 10.5,
+                  fontWeight: 500,
+                  lineHeight: 1.4,
+                  color: "#FDE68A",
+                }}
+              >
+                {responseTip.fallbackNote}
               </div>
             )}
 
@@ -392,8 +413,8 @@ export function ResponseCard({
         ) : (
           <div style={{ fontSize: 11.5, lineHeight: 1.48, color: "#94A3B8" }}>
             {hasApiKey
-              ? "Your voice answers will appear in this container. Tap Ask Gemini by Voice above to start."
-              : "Add your Gemini API key below to start asking voice questions."}
+              ? `Your voice answers (${activeProviderLabel}) will appear here. Tap Ask Deck Assist by Voice above to start.`
+              : "Add your required Gemini Voice key below to unlock Deck Assist."}
           </div>
         )}
       </div>

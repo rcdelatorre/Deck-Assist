@@ -1,0 +1,55 @@
+{
+  "defaultAnswerProvider": "gemini",
+  "answerProviderOrder": ["gemini", "openrouter"],
+  "providers": {
+    "gemini": {
+      "id": "gemini",
+      "label": "Google Gemini",
+      "shortLabel": "Gemini",
+      "model": "gemini-4-hydrogen",
+      "modelDisplay": "Gemini Flash",
+      "apiType": "gemini",
+      "host": "generativelanguage.googleapis.com",
+      "verifyPath": "/v1beta/models?pageSize=1",
+      "chatPath": "",
+      "extraHeaders": {},
+      "keyPrefix": "AIza",
+      "placeholder": "AIza...",
+      "minKeyLength": 20,
+      "docsUrl": "https://aistudio.google.com/app/apikey",
+      "docsLabel": "aistudio.google.com/app/apikey",
+      "altDocsUrl": "https://console.cloud.google.com/projectselector2/apis/credentials",
+      "altDocsLabel": "Cloud Console Project Credentials",
+      "freeTierNote": "Free tier · Voice STT + Screen Vision",
+      "setupInstructions": "Create a free Google Gemini API key on a phone, PC, or Desktop browser at AI Studio or Cloud Console (Gaming Mode blocks Google AI Studio).",
+      "supportsVoice": true,
+      "supportsVision": true
+    },
+    "openrouter": {
+      "id": "openrouter",
+      "label": "OpenRouter",
+      "shortLabel": "OpenRouter",
+      "model": "openrouter/free",
+      "modelDisplay": "OpenRouter Free Vision",
+      "apiType": "openai_compat",
+      "host": "openrouter.ai",
+      "verifyPath": "/api/v1/key",
+      "chatPath": "/api/v1/chat/completions",
+      "extraHeaders": {
+        "HTTP-Referer": "https://github.com/rcdelatorre/Deck-Assist",
+        "X-Title": "Deck Assist"
+      },
+      "keyPrefix": "sk-or-",
+      "placeholder": "sk-or-...",
+      "minKeyLength": 20,
+      "docsUrl": "https://openrouter.ai/settings/keys",
+      "docsLabel": "openrouter.ai/settings/keys",
+      "altDocsUrl": "",
+      "altDocsLabel": "",
+      "freeTierNote": "Free tier ($0 router) · Screen Vision Included",
+      "setupInstructions": "Open OpenRouter Keys on a phone or PC, create an API key ($0 free router works without a card), and paste your sk-or-... key.",
+      "supportsVoice": false,
+      "supportsVision": true
+    }
+  }
+}

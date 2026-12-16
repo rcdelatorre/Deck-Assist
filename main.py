@@ -9,8 +9,10 @@ PY_MODULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_module
 if os.path.isdir(PY_MODULES) and PY_MODULES not in sys.path:
     sys.path.insert(0, PY_MODULES)
 
+from deck_assist.config_loader import normalize_provider_id
 from deck_assist.gemini_client import GeminiClient
 from deck_assist.live_ws import LiveWsPool
+from deck_assist.openai_compat_client import OpenAICompatClient, validate_provider_key_format
 from deck_assist.settings_store import ConversationHistory, SettingsStore
 from deck_assist.steam_context import SteamContextResolver
 from deck_assist.voice_session import VoiceSessionController, VoiceState
@@ -27,6 +29,11 @@ class Plugin:
         self._store = SettingsStore(SETTINGS_FILE, logger=decky.logger)
         self.settings = self._store.data
         self._gemini = GeminiClient(self._store.get_api_key, logger=decky.logger)
+        self._openai_compat = OpenAICompatClient(
+            self._store.get_api_key,
+            self._gemini.ssl_context,
+            logger=decky.logger,
+        )
         self._live_ws = LiveWsPool(
             self._store.get_api_key,
             self._gemini.ssl_context,
@@ -42,12 +49,13 @@ class Plugin:
             history=self._history,
             decky_user=self._decky_user,
             logger=decky.logger,
+            openai_compat=self._openai_compat,
         )
         self._wifi = WifiKeyReceiver(
-            save_and_verify_fn=self.save_and_verify_api_key,
-            get_status_key_info_fn=lambda: (
-                bool(self._store.get_api_key()),
-                self._store.mask_secret(self._store.get_api_key()),
+            save_and_verify_fn=lambda raw_key, provider="gemini": self.save_and_verify_provider_key(provider, raw_key),
+            get_status_key_info_fn=lambda provider="gemini": (
+                bool(self._store.get_api_key(provider)),
+                self._store.mask_secret(self._store.get_api_key(provider)),
             ),
             logger=decky.logger,
         )
@@ -63,6 +71,7 @@ class Plugin:
         await self._voice.unload()
         await asyncio.to_thread(self._store.sweep_stale_temp_files, 0.0, "")
         self._gemini.close()
+        self._openai_compat.close()
         self._gemini.clear_cooldowns()
         self._history.clear()
         self._steam.reset_caches()
@@ -86,26 +95,50 @@ class Plugin:
         await asyncio.to_thread(self._store.save_disk)
         return {"ok": True, "settings": public}
 
-    async def save_and_verify_api_key(self, raw_key: str) -> Dict[str, Any]:
-        clean = str(raw_key or "").strip()
-        if len(clean) < 12:
-            return {"ok": False, "error": "Enter a valid Gemini API key (starts with AIza...)."}
-        check = await asyncio.to_thread(self._gemini.verify_api_key_sync, clean)
+    async def save_and_verify_provider_key(self, provider: str, raw_key: str) -> Dict[str, Any]:
+        pid = normalize_provider_id(provider)
+        ok, clean, fmt_err = validate_provider_key_format(pid, raw_key)
+        if not ok:
+            return {"ok": False, "error": fmt_err}
+        if pid == "gemini":
+            check = await asyncio.to_thread(self._gemini.verify_api_key_sync, clean)
+        else:
+            check = await asyncio.to_thread(self._openai_compat.verify_api_key_sync, pid, clean)
         if not check.get("ok"):
             return check
-        self._store.data["gemini_api_key"] = clean
+        masked = self._store.set_provider_key(pid, clean)
+        if pid != "gemini":
+            self._store.data["active_answer_provider"] = pid
         await asyncio.to_thread(self._store.save_disk)
-        return {"ok": True, "key_masked": self._store.mask_secret(clean)}
+        return {
+            "ok": True,
+            "provider": pid,
+            "key_masked": masked,
+            "provider_status": self._store.build_provider_status(),
+            "active_answer_provider": self._store.get_active_answer_provider(),
+        }
+
+    async def clear_provider_key(self, provider: str) -> Dict[str, Any]:
+        pid = normalize_provider_id(provider)
+        self._store.clear_provider_key(pid)
+        await asyncio.to_thread(self._store.save_disk)
+        return {
+            "ok": True,
+            "provider": pid,
+            "provider_status": self._store.build_provider_status(),
+            "active_answer_provider": self._store.get_active_answer_provider(),
+        }
+
+    async def save_and_verify_api_key(self, raw_key: str) -> Dict[str, Any]:
+        return await self.save_and_verify_provider_key("gemini", raw_key)
 
     async def clear_api_key(self) -> Dict[str, Any]:
-        self._store.data.pop("gemini_api_key", None)
-        await asyncio.to_thread(self._store.save_disk)
-        return {"ok": True}
+        return await self.clear_provider_key("gemini")
 
     # ── Wi-Fi QR Key Receiver Endpoints ───────────────────────────────────────
 
-    async def start_wifi_key_receiver(self) -> Dict[str, Any]:
-        return await self._wifi.start()
+    async def start_wifi_key_receiver(self, provider: str = "gemini") -> Dict[str, Any]:
+        return await self._wifi.start(provider=provider)
 
     async def stop_wifi_key_receiver(self) -> Dict[str, Any]:
         await self._wifi.stop()
@@ -205,6 +238,11 @@ class Plugin:
         )
 
     async def ask_gemini(
+        self, prompt: str, game_title: str = "", scene_context: str = "", game_context_json: str = ""
+    ) -> Dict[str, Any]:
+        return await self._voice.ask_gemini(prompt, game_title, scene_context, game_context_json)
+
+    async def ask_assist(
         self, prompt: str, game_title: str = "", scene_context: str = "", game_context_json: str = ""
     ) -> Dict[str, Any]:
         return await self._voice.ask_gemini(prompt, game_title, scene_context, game_context_json)

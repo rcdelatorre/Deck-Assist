@@ -62,6 +62,33 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertIn("Q2", block)
         self.assertIn("Q3", block)
 
+    def test_multi_provider_keys_and_active_provider(self):
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GEMINI_API_KEY", "OPENROUTER_API_KEY")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = os.path.join(tmpdir, "settings.json")
+                store = SettingsStore(cfg_path)
+                store.set_provider_key("openrouter", "sk-or-v1-TestOpenRouterKey12345")
+                pub = store.apply_update({"active_answer_provider": "openrouter"})
+                self.assertEqual(pub["active_answer_provider"], "openrouter")
+                self.assertTrue(pub["provider_status"]["openrouter"]["has_key"])
+                self.assertFalse(pub["has_api_key"])
+                self.assertEqual(store.get_api_key("openrouter"), "sk-or-v1-TestOpenRouterKey12345")
+
+                # Unknown or legacy provider IDs fall back safely to gemini
+                for stale_id in ("legacy-provider", "unknown-ai"):
+                    stale_pub = store.apply_update({"active_answer_provider": stale_id})
+                    self.assertEqual(stale_pub["active_answer_provider"], "gemini")
+
+                # Clearing provider key removes only that provider
+                store.set_provider_key("openrouter", "")
+                self.assertEqual(store.get_api_key("openrouter"), "")
+                self.assertFalse(store.build_provider_status()["openrouter"]["has_key"])
+
 
 if __name__ == "__main__":
     unittest.main()

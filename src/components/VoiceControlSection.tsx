@@ -33,7 +33,7 @@ export function VoiceControlSection({
               ? "Stop & Send"
               : voiceState === "thinking"
               ? "Thinking..."
-              : "Ask Gemini by Voice"}
+              : "Ask Deck Assist by Voice"}
           </ButtonItem>
         </div>
       </PanelSectionRow>

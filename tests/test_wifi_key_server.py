@@ -83,6 +83,41 @@ class WifiKeyServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("invalid PIN", status["last_result"])
             await receiver.stop()
 
+    async def test_start_for_custom_provider_renders_provider_links_and_dispatches_provider_id(self):
+        saved_calls = []
+
+        async def save_and_verify(key: str, provider: str = "gemini") -> dict:
+            saved_calls.append((provider, key))
+            return {"ok": True, "key_masked": "sk-o••••Test"}
+
+        receiver = WifiKeyReceiver(save_and_verify, lambda _provider="gemini": (False, ""))
+        with mock.patch("deck_assist.wifi_key_server.get_lan_ip", return_value="127.0.0.1"):
+            started = await receiver.start(provider="openrouter")
+            self.assertTrue(started["ok"])
+            self.assertEqual(started["provider"], "openrouter")
+
+            code, html_body = await asyncio.to_thread(_http_request, started["url"])
+            self.assertEqual(code, 200)
+            self.assertIn("openrouter.ai/settings/keys", html_body)
+
+            base_url = started["url"].split("/?")[0]
+            payload = json.dumps({
+                "pin": started["pin"],
+                "provider": "openrouter",
+                "api_key": "sk-or-v1-ValidOpenRouterKey1234",
+            }).encode("utf-8")
+            code, body = await asyncio.to_thread(
+                _http_request,
+                f"{base_url}/save",
+                "POST",
+                payload,
+                {"Content-Type": "application/json"},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(body)["ok"])
+            self.assertEqual(saved_calls, [("openrouter", "sk-or-v1-ValidOpenRouterKey1234")])
+            await receiver.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

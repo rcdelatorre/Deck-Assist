@@ -1,7 +1,7 @@
 {
   "name": "deck-assist",
-  "version": "1.0.7",
-  "description": "Gemini real-time gaming assistant plugin for Decky Loader",
+  "version": "1.0.8",
+  "description": "Voice-first AI gaming assistant plugin for Steam Deck Decky Loader",
   "author": "rcdelatorre",
   "license": "Apache-2.0",
   "packageManager": "pnpm@9.15.0",

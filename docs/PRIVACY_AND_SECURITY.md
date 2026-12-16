@@ -3,12 +3,13 @@
 Deck Assist is designed so Steam Deck owners remain in complete control of their credentials, audio, and screen context.
 
 ## 1. Local Credential Storage
-- Your Gemini API key is stored locally on your Steam Deck at `~/homebrew/settings/deck-assist/settings.json` using atomic temporary writes and `0600` owner-only file permissions.
-- The key is never returned in plaintext to the UI (only a masked preview such as `AIza••••wxyz`) and is sent to Google Gemini strictly via the `x-goog-api-key` HTTP header on REST calls.
-- Removing the key deletes it from `settings.json` immediately.
+- Your Gemini Voice API key and optional **OpenRouter** Answer AI provider key are stored locally on your Steam Deck at `~/homebrew/settings/deck-assist/settings.json` using atomic temporary writes and `0600` owner-only file permissions.
+- Keys are never returned in plaintext to the UI (only a masked preview such as `AIza••••wxyz`) and are sent exclusively via TLS headers (`x-goog-api-key` for Gemini, `Authorization: Bearer` for OpenRouter).
+- Removing a key deletes it from `settings.json` immediately.
 
-## 2. Direct-to-Google Communication
-- All voice transcription and question answering calls go directly from your Steam Deck to `https://generativelanguage.googleapis.com` over TLS.
+## 2. Direct-to-Provider Communication
+- Voice transcription calls go directly from your Steam Deck to `https://generativelanguage.googleapis.com` over TLS.
+- Question answering calls go directly from your Steam Deck to whichever Answer AI provider you selected (`generativelanguage.googleapis.com` or `openrouter.ai`), verified against strict host allowlists. If both keys are saved and a transient outage occurs, Deck Assist can automatically fall back over TLS between `openrouter.ai` and `generativelanguage.googleapis.com` (skipping fallback to OpenRouter if Gemini authentication fails) and explicitly labels the answering provider on the response card.
 - No intermediate analytics, telemetry, or third-party proxy servers are used.
 
 ## 3. Ephemeral Voice, Screen Vision & Web Search Handling

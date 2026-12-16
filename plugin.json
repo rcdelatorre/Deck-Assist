@@ -6,11 +6,11 @@
   "publish": {
     "tags": [
       "ai",
-      "gemini",
       "voice",
-      "assistant"
+      "assistant",
+      "steam-deck"
     ],
-    "description": "Voice-first Gemini gaming assistant inside Decky Loader's Quick Access Menu with QR-code Wi-Fi key setup.",
+    "description": "Voice-first Steam Deck gaming companion inside Decky Loader's Quick Access Menu with Gemini voice STT, free vision AI providers, and QR Wi-Fi key setup.",
     "image": "https://raw.githubusercontent.com/rcdelatorre/Deck-Assist/main/assets/store-banner.png"
   }
 }

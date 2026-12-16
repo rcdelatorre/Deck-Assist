@@ -2,23 +2,30 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { definePlugin, useQuickAccessVisible } from "@decky/api";
 import { PanelSection, PanelSectionRow } from "@decky/ui";
 import {
-  clearApiKey,
+  clearProviderKey,
   detectActiveGame,
   getSettings,
   getWifiReceiverStatus,
-  saveAndVerifyApiKey,
+  saveAndVerifyProviderKey,
   saveSettings,
   startWifiKeyReceiver,
   stopWifiKeyReceiver,
 } from "./api";
 import { ApiKeySection } from "./components/ApiKeySection";
-import { GeminiStarSvg } from "./components/Icons";
+import { DeckAssistLogoSvg } from "./components/Icons";
 import { PreferencesSection } from "./components/PreferencesSection";
 import { VoiceControlSection } from "./components/VoiceControlSection";
 import { useQamFocusNavigation } from "./hooks/useQamFocusNavigation";
 import { useVoiceAssistantActions } from "./hooks/useVoiceAssistantActions";
 import { qamStore } from "./state/qamStore";
-import type { ActiveGameInfo, PluginSettingsData, PluginSettingsPatch, WifiInfo } from "./types";
+import {
+  type ActiveGameInfo,
+  type AnswerProviderId,
+  PROVIDER_SPECS,
+  type PluginSettingsData,
+  type PluginSettingsPatch,
+  type WifiInfo,
+} from "./types";
 import { calcGateThreshold } from "./utils/audio";
 import { smartScrollQamTarget, stepResponseReadingScroll } from "./utils/qamScroll";
 import { collectSteamClientContext } from "./utils/steamClient";
@@ -68,15 +75,72 @@ const QAM_PLUGIN_CSS = `
     box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.24) !important;
     outline: none !important;
   }
+  .da-provider-track {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
+    background: rgba(9, 14, 23, 0.94);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    overflow: hidden;
+  }
+  .da-provider-seg {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    min-height: 0 !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 7px 8px !important;
+    border-radius: 7px !important;
+    background: transparent !important;
+    border: 1.5px solid transparent !important;
+    box-shadow: none !important;
+    text-align: left !important;
+    color: #CBD5E1 !important;
+    cursor: pointer;
+    user-select: none;
+    overflow: hidden !important;
+    outline: none !important;
+    transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .da-provider-seg.da-provider-seg-active {
+    background: rgba(30, 58, 95, 0.72) !important;
+    border-color: rgba(56, 189, 248, 0.45) !important;
+    box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.14) !important;
+    color: #F8FAFC !important;
+  }
+  .da-provider-seg:focus,
+  .da-provider-seg.gpfocus,
+  .da-provider-seg.gpfocuswithin {
+    background: rgba(56, 189, 248, 0.16) !important;
+    border-color: #38BDF8 !important;
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.50) !important;
+    outline: none !important;
+  }
+  .da-provider-seg.da-provider-seg-active:focus,
+  .da-provider-seg.da-provider-seg-active.gpfocus,
+  .da-provider-seg.da-provider-seg-active.gpfocuswithin {
+    background: rgba(30, 64, 110, 0.88) !important;
+    border-color: #38BDF8 !important;
+    box-shadow: inset 0 0 0 1px rgba(125, 211, 252, 0.55) !important;
+    outline: none !important;
+  }
 `;
 
 function QuickAccessSettings() {
   const [settings, setSettings] = useState<PluginSettingsData | null>(qamStore.cachedSettings);
   const [activeGame, setActiveGame] = useState<ActiveGameInfo>(qamStore.activeGame);
   const [editingKey, setEditingKey] = useState(false);
-  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [keyInput, setKeyInput] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
-  const [keyMessage, setKeyMessage] = useState<string | null>(null);
+  const [keyStatusMessage, setKeyStatusMessage] = useState<string | null>(null);
   const [wifiInfo, setWifiInfo] = useState<WifiInfo | null>(null);
   const [responseFocused, setResponseFocused] = useState<boolean>(false);
 
@@ -95,7 +159,7 @@ function QuickAccessSettings() {
 
   const isQuickAccessVisible = typeof useQuickAccessVisible === "function" ? useQuickAccessVisible() : true;
   const hasSettings = settings !== null;
-  const hasApiKey = Boolean(settings?.has_api_key);
+  const hasGeminiKey = Boolean(settings?.has_api_key || settings?.provider_status?.gemini?.has_key);
 
   const {
     lastFocusIdRef,
@@ -149,6 +213,7 @@ function QuickAccessSettings() {
             ...settingsRef.current,
             has_api_key: s.has_api_key,
             key_masked: s.key_masked,
+            provider_status: s.provider_status,
             account_profile: {
               ...s.account_profile,
               ...settingsRef.current.account_profile,
@@ -218,7 +283,7 @@ function QuickAccessSettings() {
     isQuickAccessVisible,
     settingsRef,
     activeGameRef,
-    hasApiKey,
+    hasApiKey: hasGeminiKey,
     refreshActiveGame,
     scrollResponseIntoView,
     scheduleFocusRestore,
@@ -239,7 +304,7 @@ function QuickAccessSettings() {
       smartScrollQamTarget(rootRef.current, "key-wifi", wifiCardRef.current, false);
     }, 60);
     return () => window.clearTimeout(tid);
-  }, [wifiInfo?.active]);
+  }, [wifiInfo?.active, wifiInfo?.provider]);
 
   useEffect(() => {
     if (!isQuickAccessVisible) return;
@@ -258,7 +323,13 @@ function QuickAccessSettings() {
     getWifiReceiverStatus()
       .then((st) => {
         if (mountedRef.current && st.active) {
-          setWifiInfo({ active: true, url: st.url, pin: st.pin, qr_rows: st.qr_rows || [] });
+          setWifiInfo({
+            active: true,
+            provider: st.provider || "gemini",
+            url: st.url,
+            pin: st.pin,
+            qr_rows: st.qr_rows || [],
+          });
         }
       })
       .catch(() => {});
@@ -289,7 +360,7 @@ function QuickAccessSettings() {
           if (mountedRef.current && !st.active) {
             setWifiInfo(null);
             if (st.last_result) {
-              setKeyMessage(st.last_result);
+              setKeyStatusMessage(st.last_result);
               setEditingKey(false);
               loadSettings();
             }
@@ -298,7 +369,7 @@ function QuickAccessSettings() {
         .catch(() => {});
     }, 1500);
     return () => window.clearInterval(id);
-  }, [wifiInfo?.active, loadSettings]);
+  }, [wifiInfo?.active, wifiInfo?.provider, loadSettings]);
 
   if (!settings) {
     return (
@@ -341,39 +412,50 @@ function QuickAccessSettings() {
     }
   };
 
-  const handleSaveApiKey = async () => {
-    const clean = apiKeyInput.trim();
+  const activeAnswerProvider: AnswerProviderId = settings.active_answer_provider || "gemini";
+  const providerStatus = settings.provider_status || {};
+  const effectiveProviderId: AnswerProviderId =
+    activeAnswerProvider !== "gemini" && providerStatus[activeAnswerProvider]?.has_key
+      ? activeAnswerProvider
+      : "gemini";
+  const effectiveProviderLabel = PROVIDER_SPECS[effectiveProviderId]?.shortLabel || "Gemini";
+
+  const handleSaveProviderKey = async (provider: AnswerProviderId, rawInput: string) => {
+    const clean = rawInput.trim();
     if (!clean || keyBusy) return;
+    const spec = PROVIDER_SPECS[provider];
     setKeyBusy(true);
-    setKeyMessage(null);
+    setKeyStatusMessage(null);
     try {
-      const res = await saveAndVerifyApiKey(clean);
+      const res = await saveAndVerifyProviderKey(provider, clean);
       if (res.ok) {
-        setApiKeyInput("");
+        setKeyInput("");
         setEditingKey(false);
         setWifiInfo(null);
-        setKeyMessage(`Gemini key verified and saved (${res.key_masked || "Active"}).`);
+        setKeyStatusMessage(`${spec.shortLabel} key verified and saved (${res.key_masked || "Active"}).`);
         recordFocusTarget("key-update");
         loadSettings();
         scheduleFocusRestore("key-update");
       } else {
-        setKeyMessage(res.error || "Failed to verify Gemini API key.");
+        setKeyStatusMessage(res.error || `Failed to verify ${spec.label} API key.`);
       }
     } catch {
-      setKeyMessage("Unable to contact plugin backend.");
+      setKeyStatusMessage("Unable to contact plugin backend.");
     } finally {
       setKeyBusy(false);
     }
   };
 
-  const handleClearApiKey = async () => {
+  const handleClearProviderKey = async (provider: AnswerProviderId) => {
+    const spec = PROVIDER_SPECS[provider];
     setKeyBusy(true);
-    setKeyMessage(null);
+    setKeyStatusMessage(null);
     try {
-      await clearApiKey();
-      setApiKeyInput("");
+      await clearProviderKey(provider);
+      setKeyInput("");
       setEditingKey(false);
-      setKeyMessage("Saved Gemini API key removed.");
+      setWifiInfo(null);
+      setKeyStatusMessage(`Saved ${spec.shortLabel} API key removed.`);
       recordFocusTarget("key-wifi");
       loadSettings();
       scheduleFocusRestore("key-wifi");
@@ -382,32 +464,50 @@ function QuickAccessSettings() {
     }
   };
 
-  const handleToggleWifiReceiver = async () => {
+  const handleToggleWifiReceiver = async (provider: AnswerProviderId) => {
     setKeyBusy(true);
-    setKeyMessage(null);
+    setKeyStatusMessage(null);
     try {
-      if (wifiInfo?.active) {
+      if (wifiInfo?.active && (wifiInfo.provider || "gemini") === provider) {
         await stopWifiKeyReceiver();
         setWifiInfo(null);
-        setKeyMessage("Local Wi-Fi key receiver stopped.");
+        setKeyStatusMessage("Local Wi-Fi key receiver stopped.");
       } else {
-        const res = await startWifiKeyReceiver();
+        const res = await startWifiKeyReceiver(provider);
         if (res.ok && res.url && res.pin) {
           setWifiInfo({
             active: true,
+            provider: res.provider || provider,
             url: res.url,
             pin: res.pin,
             qr_rows: res.qr_rows || [],
           });
         } else {
-          setKeyMessage(res.error || "Unable to start local Wi-Fi key receiver.");
+          setKeyStatusMessage(res.error || "Unable to start local Wi-Fi key receiver.");
         }
       }
     } catch {
-      setKeyMessage("Unable to contact plugin backend.");
+      setKeyStatusMessage("Unable to contact plugin backend.");
     } finally {
       setKeyBusy(false);
     }
+  };
+
+  const handleSelectAnswerProvider = (nextProvider: AnswerProviderId) => {
+    const segFocusId = `answer-provider-${nextProvider}`;
+    recordFocusTarget(segFocusId);
+    setKeyInput("");
+    setEditingKey(false);
+    setKeyStatusMessage(null);
+    if (wifiInfo?.active && (wifiInfo.provider || "gemini") !== nextProvider) {
+      void stopWifiKeyReceiver().catch(() => {});
+      setWifiInfo(null);
+    }
+    updateSettings(
+      { active_answer_provider: nextProvider, last_focused_id: segFocusId },
+      true
+    );
+    scheduleFocusRestore(segFocusId);
   };
 
   const micSensitivity = Number(settings.mic_sensitivity ?? 75);
@@ -435,7 +535,8 @@ function QuickAccessSettings() {
         responseBoxRef={responseBoxRef}
         voiceState={voiceState}
         voiceBackend={voiceBackend}
-        hasApiKey={hasApiKey}
+        hasApiKey={hasGeminiKey}
+        activeProviderLabel={effectiveProviderLabel}
         screenVisionEnabled={Boolean(settings.screen_vision_enabled ?? true)}
         activeGame={activeGame}
         micLevel={micLevel}
@@ -465,19 +566,22 @@ function QuickAccessSettings() {
       />
 
       <ApiKeySection
-        hasApiKey={hasApiKey}
-        keyMasked={settings.key_masked}
+        hasGeminiKey={hasGeminiKey}
+        geminiKeyMasked={settings.key_masked || providerStatus.gemini?.key_masked}
+        activeAnswerProvider={activeAnswerProvider}
+        providerStatus={providerStatus}
         editingKey={editingKey}
-        apiKeyInput={apiKeyInput}
+        keyInput={keyInput}
         keyBusy={keyBusy}
-        keyMessage={keyMessage}
+        statusMessage={keyStatusMessage}
         wifiInfo={wifiInfo}
         wifiCardRef={wifiCardRef}
-        onToggleEditing={() => setEditingKey((v) => !v)}
-        onApiKeyInputChange={setApiKeyInput}
-        onSaveApiKey={() => void handleSaveApiKey()}
-        onClearApiKey={() => void handleClearApiKey()}
-        onToggleWifiReceiver={() => void handleToggleWifiReceiver()}
+        onSelectAnswerProvider={handleSelectAnswerProvider}
+        onToggleEditingKey={() => setEditingKey((v) => !v)}
+        onKeyInputChange={setKeyInput}
+        onSaveKey={() => void handleSaveProviderKey(activeAnswerProvider, keyInput)}
+        onClearKey={() => void handleClearProviderKey(activeAnswerProvider)}
+        onToggleWifiReceiver={(provider) => void handleToggleWifiReceiver(provider)}
       />
 
       <PreferencesSection
@@ -499,6 +603,6 @@ export default definePlugin(() => {
   return {
     name: "Deck Assist",
     content: <QuickAccessSettings />,
-    icon: <GeminiStarSvg size={18} />,
+    icon: <DeckAssistLogoSvg size={18} />,
   };
 });

@@ -1,14 +1,16 @@
-"""Ephemeral LAN HTTP server for QR-code Gemini API key setup with PIN lockout."""
+"""Ephemeral LAN HTTP server for QR-code AI provider API key setup with PIN lockout."""
 
 import asyncio
 import hmac
 import html
+import inspect
 import json
 import secrets
 import socket
 import time
 import urllib.parse
 
+from .config_loader import get_provider_spec, normalize_provider_id
 from .qr_encoder import encode_qr_rows
 
 MAX_FAILED_PIN_ATTEMPTS = 8
@@ -50,6 +52,7 @@ class WifiKeyReceiver:
         self._last_result = ""
         self._failed_pin_attempts = 0
         self._stop_task = None
+        self._provider = "gemini"
 
     def _schedule_stop(self) -> None:
         if self._stop_task is not None and not self._stop_task.done():
@@ -82,8 +85,39 @@ class WifiKeyReceiver:
             except Exception:
                 pass
 
-    async def start(self) -> dict:
+    def _invoke_get_status_key_info(self) -> tuple:
+        try:
+            sig = inspect.signature(self._get_status_key_info)
+            params = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if len(params) >= 1 or any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+            ):
+                return self._get_status_key_info(self._provider)
+        except (TypeError, ValueError):
+            pass
+        return self._get_status_key_info()
+
+    async def _invoke_save_and_verify(self, key_val: str) -> dict:
+        try:
+            sig = inspect.signature(self._save_and_verify)
+            params = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            if len(params) >= 2 or any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+            ):
+                return await self._save_and_verify(key_val, self._provider)
+        except (TypeError, ValueError):
+            pass
+        return await self._save_and_verify(key_val)
+
+    async def start(self, provider: str = "gemini") -> dict:
         await self.stop()
+        self._provider = normalize_provider_id(provider)
         lan_ip = get_lan_ip()
         if not lan_ip:
             return {"ok": False, "error": "Steam Deck Wi-Fi IP not found. Connect to Wi-Fi first."}
@@ -101,6 +135,7 @@ class WifiKeyReceiver:
         self._qr_rows = encode_qr_rows(self._url)
         return {
             "ok": True,
+            "provider": self._provider,
             "url": self._url,
             "pin": pin,
             "qr_rows": self._qr_rows,
@@ -111,9 +146,10 @@ class WifiKeyReceiver:
         if self._server is not None and time.monotonic() > self._expires_at:
             await self.stop()
             self._last_result = "Wi-Fi key receiver timed out after 5 minutes."
-        has_api_key, key_masked = self._get_status_key_info()
+        has_api_key, key_masked = self._invoke_get_status_key_info()
         return {
             "active": self._server is not None,
+            "provider": self._provider,
             "url": self._url,
             "pin": self._pin,
             "qr_rows": self._qr_rows,
@@ -194,12 +230,44 @@ class WifiKeyReceiver:
                     )
                     return
                 safe_pin = html.escape(self._pin, quote=True)
-                page = f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Deck Assist Key Setup</title>
-<style>body{{font-family:system-ui,sans-serif;background:#0b0f17;color:#e2e8f0;margin:0;padding:20px}}.card{{max-width:460px;margin:20px auto;background:#131924;border:1px solid #334155;border-radius:14px;padding:20px}}h1{{font-size:18px;margin:0 0 8px;color:#fff}}p,li{{font-size:13px;color:#94a3b8;line-height:1.5}}a{{color:#38bdf8}}input{{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #475569;background:#090d16;color:#fff;font-family:monospace;font-size:14px;margin:10px 0}}button{{width:100%;padding:12px;border-radius:8px;border:0;background:#38bdf8;color:#090d16;font-weight:700;font-size:14px;cursor:pointer}}.msg{{margin-top:12px;font-size:13px;padding:10px;border-radius:8px;display:none}}</style></head>
-<body><div class='card'><h1>Send Gemini API Key to Steam Deck</h1>
+                spec = get_provider_spec(self._provider)
+                label = html.escape(str(spec.get("label") or "Google Gemini"))
+                short_label = html.escape(str(spec.get("shortLabel") or "Gemini"))
+                model_display = html.escape(str(spec.get("modelDisplay") or ""))
+                free_note = html.escape(str(spec.get("freeTierNote") or ""))
+                placeholder = html.escape(str(spec.get("placeholder") or "Paste API key"), quote=True)
+                docs_url = html.escape(str(spec.get("docsUrl") or ""), quote=True)
+                docs_label = html.escape(str(spec.get("docsLabel") or docs_url))
+                alt_docs_url = html.escape(str(spec.get("altDocsUrl") or ""), quote=True)
+                alt_docs_label = html.escape(str(spec.get("altDocsLabel") or ""))
+                prefix = html.escape(str(spec.get("keyPrefix") or ""))
+                if self._provider == "gemini":
+                    step_one = (
+                        f"Use an existing key from any project via <a href='{alt_docs_url}' target='_blank' rel='noopener'>{alt_docs_label}</a> "
+                        f"(pick your project &rarr; click <b>Show key</b>, and ensure <a href='https://console.cloud.google.com/apis/library/generativelanguage.googleapis.com' target='_blank' rel='noopener'>Generative Language API</a> is enabled), "
+                        f"or create a new free key at <a href='{docs_url}' target='_blank' rel='noopener'>{docs_label}</a>."
+                    )
+                    step_two = f"Copy your <code>{prefix}...</code> Gemini key and paste it below."
+                else:
+                    setup_text = html.escape(str(spec.get("setupInstructions") or ""))
+                    alt_clause = (
+                        f" (then <a href='{alt_docs_url}' target='_blank' rel='noopener'>{alt_docs_label or alt_docs_url}</a>)"
+                        if alt_docs_url
+                        else ""
+                    )
+                    step_one = f"{setup_text} Open <a href='{docs_url}' target='_blank' rel='noopener'>{docs_label}</a>{alt_clause}."
+                    step_two = (
+                        f"Copy your <code>{prefix}...</code> {short_label} key and paste it below."
+                        if prefix
+                        else f"Copy your {short_label} API key and paste it below."
+                    )
+                page = f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Deck Assist — {label} Key Setup</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0b0f17;color:#e2e8f0;margin:0;padding:20px}}.card{{max-width:460px;margin:20px auto;background:#131924;border:1px solid #334155;border-radius:14px;padding:20px}}h1{{font-size:18px;margin:0 0 6px;color:#fff}}.meta{{font-size:12px;color:#7dd3fc;margin:0 0 12px}}p,li{{font-size:13px;color:#94a3b8;line-height:1.5}}a{{color:#38bdf8}}input{{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #475569;background:#090d16;color:#fff;font-family:monospace;font-size:14px;margin:10px 0}}button{{width:100%;padding:12px;border-radius:8px;border:0;background:#38bdf8;color:#090d16;font-weight:700;font-size:14px;cursor:pointer}}.msg{{margin-top:12px;font-size:13px;padding:10px;border-radius:8px;display:none}}</style></head>
+<body><div class='card'><h1>Send {label} API Key to Steam Deck</h1>
+<div class='meta'>{model_display} &middot; {free_note}</div>
 <p>Create your free key on this device (avoiding Steam Deck Gaming Mode's browser):</p>
-<ol style='padding-left:18px'><li>Use an existing key from any project via <a href='https://console.cloud.google.com/projectselector2/apis/credentials' target='_blank' rel='noopener'>Cloud Console Project Credentials</a> (pick your project &rarr; click <b>Show key</b>, and ensure <a href='https://console.cloud.google.com/apis/library/generativelanguage.googleapis.com' target='_blank' rel='noopener'>Generative Language API</a> is enabled), or create a new key at <a href='https://aistudio.google.com/app/apikey' target='_blank' rel='noopener'>aistudio.google.com/app/apikey</a>.</li><li>Copy the <code>AIza...</code> key and paste it below.</li></ol>
-<form id='f'><input type='hidden' name='pin' value='{safe_pin}'><input id='k' name='api_key' type='password' placeholder='Paste AIza... Gemini API key' autocomplete='off' required><button id='b' type='submit'>Verify &amp; Save to Steam Deck</button></form>
+<ol style='padding-left:18px'><li>{step_one}</li><li>{step_two}</li></ol>
+<form id='f'><input type='hidden' name='pin' value='{safe_pin}'><input id='k' name='api_key' type='password' placeholder='Paste {placeholder} {short_label} API key' autocomplete='off' required><button id='b' type='submit'>Verify &amp; Save to Steam Deck</button></form>
 <div id='m' class='msg'></div></div>
 <script>
 document.getElementById('f').addEventListener('submit', async (e) => {{
@@ -260,9 +328,10 @@ document.getElementById('f').addEventListener('submit', async (e) => {{
                     )
                     return
 
-                res = await self._save_and_verify(key_val)
+                res = await self._invoke_save_and_verify(key_val)
                 if res.get("ok"):
-                    self._last_result = f"Gemini key saved via Wi-Fi ({res.get('key_masked', 'Active')})."
+                    short_label = str(get_provider_spec(self._provider).get("shortLabel") or self._provider)
+                    self._last_result = f"{short_label} key saved via Wi-Fi ({res.get('key_masked', 'Active')})."
                     await self._send_response(writer, 200, "OK", "application/json", json.dumps(res))
                     self._schedule_stop()
                 else:

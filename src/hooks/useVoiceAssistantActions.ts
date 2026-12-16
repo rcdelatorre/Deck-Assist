@@ -14,7 +14,14 @@ import {
 } from "../api";
 import { useWebAudioCapture } from "./useWebAudioCapture";
 import { qamStore } from "../state/qamStore";
-import type { ActiveGameInfo, PluginSettingsData, RecordingMode, TipData, VoiceState } from "../types";
+import {
+  type ActiveGameInfo,
+  PROVIDER_SPECS,
+  type PluginSettingsData,
+  type RecordingMode,
+  type TipData,
+  type VoiceState,
+} from "../types";
 
 interface SideMenuControllerLike {
   CloseSideMenus?: () => void;
@@ -346,7 +353,11 @@ export function useVoiceAssistantActions({
     } else if (searchEnabled && stage1.needs_web_search) {
       setThinkingStatus("Searching the web for up-to-date info...");
     } else {
-      setThinkingStatus("Fetching Gemini response...");
+      const pid = settingsRef.current?.active_answer_provider || "gemini";
+      const hasProviderKey = pid === "gemini" ? true : Boolean(settingsRef.current?.provider_status?.[pid]?.has_key);
+      const effectivePid = hasProviderKey ? pid : "gemini";
+      const label = PROVIDER_SPECS[effectivePid]?.shortLabel || "Gemini";
+      setThinkingStatus(`Fetching ${label} response...`);
     }
 
     let finalRes = await completeVoiceAssist(

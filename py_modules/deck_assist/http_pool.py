@@ -448,6 +448,244 @@ class PooledHttpsTransport:
                 raise
         raise RuntimeError("HTTPS keep-alive request failed")
 
+    @staticmethod
+    def extract_openai_text(payload_obj: Dict[str, Any]) -> str:
+        choices = payload_obj.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return ""
+        choice = choices[0]
+        delta = choice.get("delta")
+        if isinstance(delta, dict):
+            content = delta.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return "".join(
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict)
+                )
+        msg = choice.get("message")
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                return "".join(
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict)
+                )
+        legacy_text = choice.get("text")
+        if isinstance(legacy_text, str):
+            return legacy_text
+        return ""
+
+    @staticmethod
+    def extract_openai_choice_issue(
+        payload_obj: Dict[str, Any],
+        provider_label: str = "AI provider",
+    ) -> str:
+        choices = payload_obj.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return ""
+        choice = choices[0]
+        choice_err = choice.get("error")
+        if isinstance(choice_err, dict):
+            code = choice_err.get("code", 502)
+            message = str(choice_err.get("message") or choice_err).strip()[:200]
+            return f"{provider_label} HTTP {code}: {message}".strip()
+        msg = choice.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("refusal"), str) and msg["refusal"].strip():
+            return f"{provider_label} refused response: {msg['refusal'].strip()[:160]}"
+        finish = str(choice.get("finish_reason") or "").strip().lower()
+        if finish == "content_filter":
+            return f"{provider_label} filtered response"
+        return ""
+
+    @classmethod
+    def flush_openai_sse_event(
+        cls,
+        event_lines: List[str],
+        text_parts: List[str],
+        state: Dict[str, Any],
+        provider_label: str = "AI provider",
+    ) -> None:
+        if not event_lines:
+            return
+        data_str = "\n".join(event_lines).strip()
+        event_lines.clear()
+        if not data_str or data_str == "[DONE]":
+            return
+        state["saw_event"] = True
+        try:
+            obj = json.loads(data_str)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return
+        if not isinstance(obj, dict):
+            return
+        if "error" in obj:
+            err_info = obj["error"]
+            if isinstance(err_info, dict):
+                code = err_info.get("code", 500)
+                message = err_info.get("message", data_str[:200])
+                raise RuntimeError(f"{provider_label} HTTP {code}: {message}".strip())
+            raise RuntimeError(f"{provider_label}: {str(err_info)[:200]}")
+        if obj.get("choices"):
+            state["saw_candidate"] = True
+            choice_issue = cls.extract_openai_choice_issue(obj, provider_label=provider_label)
+            if choice_issue:
+                if " HTTP " in choice_issue:
+                    raise RuntimeError(choice_issue)
+                state["choice_issue"] = choice_issue
+            delta = cls.extract_openai_text(obj)
+            if delta:
+                text_parts.append(delta)
+
+    def post_openai_request(
+        self,
+        path: str,
+        api_key: str,
+        payload: Dict[str, Any],
+        extra_headers: Optional[Dict[str, str]] = None,
+        provider_label: str = "AI provider",
+        first_byte_timeout_sec: float = 11.0,
+        stream_cap_sec: float = 18.0,
+        expect_sse: bool = True,
+        abort_event: Optional[threading.Event] = None,
+    ) -> str:
+        body_bytes = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json" if expect_sse else "application/json",
+            "Connection": "keep-alive",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "DeckAssist/1.0.8",
+        }
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if k and v:
+                    headers[str(k)] = str(v)
+        started_at = time.monotonic()
+        total_deadline = started_at + max(float(stream_cap_sec), float(first_byte_timeout_sec), 3.0)
+
+        for attempt in range(2):
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("Aborted: request superseded")
+            remaining_total = total_deadline - time.monotonic()
+            if remaining_total <= 0.4:
+                raise TimeoutError(f"{provider_label} request timed out")
+            per_io_timeout = min(max(1.0, float(first_byte_timeout_sec)), remaining_total)
+            conn: Optional[_FastHTTPSConnection] = None
+            used_pooled = False
+            saw_any_response_bytes = False
+            try:
+                conn, used_pooled = self.acquire(
+                    per_io_timeout,
+                    connect_timeout_sec=min(3.5, max(1.0, remaining_total * 0.5)),
+                    force_fresh=(attempt > 0),
+                )
+                if conn.sock is not None:
+                    conn.sock.settimeout(per_io_timeout)
+                conn.request("POST", path, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+                ctype = (resp.getheader("Content-Type") or "").lower()
+
+                if resp.status >= 400:
+                    raw_err = resp.read()
+                    self._close_conn_quiet(conn)
+                    err_text = raw_err.decode("utf-8", errors="ignore")
+                    raise RuntimeError(f"{provider_label} HTTP {resp.status}: {err_text[:240]}")
+
+                if expect_sse and "text/event-stream" in ctype:
+                    raw_buf = bytearray()
+                    event_lines: List[str] = []
+                    text_parts: List[str] = []
+                    sse_state: Dict[str, Any] = {
+                        "saw_event": False,
+                        "saw_candidate": False,
+                        "choice_issue": "",
+                    }
+                    while True:
+                        if abort_event is not None and abort_event.is_set():
+                            self._close_conn_quiet(conn)
+                            raise RuntimeError("Aborted: request superseded")
+                        rem = total_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise TimeoutError(f"{provider_label} response stream timed out")
+                        chunk_timeout = min(
+                            max(1.0, float(first_byte_timeout_sec))
+                            if not sse_state["saw_event"]
+                            else min(8.5, max(2.0, float(first_byte_timeout_sec))),
+                            max(0.5, rem),
+                        )
+                        if conn.sock is not None:
+                            conn.sock.settimeout(chunk_timeout)
+                        chunk = resp.read1(8192)
+                        if not chunk:
+                            break
+                        saw_any_response_bytes = True
+                        raw_buf.extend(chunk)
+                        while True:
+                            nl = raw_buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            line = bytes(raw_buf[:nl]).rstrip(b"\r").decode("utf-8", errors="replace")
+                            del raw_buf[: nl + 1]
+                            if line == "":
+                                self.flush_openai_sse_event(
+                                    event_lines, text_parts, sse_state, provider_label=provider_label
+                                )
+                            elif line.startswith("data:"):
+                                event_lines.append(line[5:].lstrip())
+                    if raw_buf:
+                        tail_line = bytes(raw_buf).rstrip(b"\r").decode("utf-8", errors="replace")
+                        if tail_line.startswith("data:"):
+                            event_lines.append(tail_line[5:].lstrip())
+                    self.flush_openai_sse_event(
+                        event_lines, text_parts, sse_state, provider_label=provider_label
+                    )
+                    if resp.isclosed():
+                        self.release(conn)
+                    else:
+                        self._close_conn_quiet(conn)
+                    text_out = "".join(text_parts).strip()
+                    if not text_out:
+                        issue = str(sse_state.get("choice_issue") or "").strip()
+                        raise RuntimeError(issue or f"{provider_label} returned empty response")
+                    return text_out
+
+                raw = resp.read()
+                saw_any_response_bytes = bool(raw)
+                self.release(conn)
+                body = json.loads(raw.decode("utf-8"))
+                if isinstance(body, dict) and "error" in body:
+                    err_info = body["error"]
+                    if isinstance(err_info, dict):
+                        code = err_info.get("code", 502)
+                        message = str(err_info.get("message") or err_info)[:200]
+                        raise RuntimeError(f"{provider_label} HTTP {code}: {message}".strip())
+                    raise RuntimeError(f"{provider_label}: {str(err_info)[:200]}")
+                text_out = self.extract_openai_text(body).strip() if isinstance(body, dict) else ""
+                if not text_out:
+                    issue = (
+                        self.extract_openai_choice_issue(body, provider_label=provider_label)
+                        if isinstance(body, dict)
+                        else ""
+                    )
+                    raise RuntimeError(issue or f"{provider_label} returned empty response")
+                return text_out
+            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
+                self._close_conn_quiet(conn)
+                is_immediate_drop = isinstance(
+                    exc, (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)
+                )
+                if attempt == 0 and not saw_any_response_bytes and (used_pooled or is_immediate_drop):
+                    if (total_deadline - time.monotonic()) > 1.5:
+                        continue
+                raise
+        raise RuntimeError(f"{provider_label} HTTPS keep-alive request failed")
+
     def post_request(
         self,
         path: str,

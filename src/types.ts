@@ -9,6 +9,68 @@ export type AssistantStyle =
 export type SpoilerPolicy = "strict" | "balanced" | "full";
 export type VoiceState = "idle" | "recording" | "thinking";
 export type RecordingMode = "none" | "native" | "web";
+export type AnswerProviderId = "gemini" | "openrouter";
+
+export interface ProviderSpec {
+  id: AnswerProviderId;
+  label: string;
+  shortLabel: string;
+  model: string;
+  modelDisplay: string;
+  placeholder: string;
+  keyPrefix: string;
+  docsUrl: string;
+  docsLabel: string;
+  altDocsUrl?: string;
+  altDocsLabel?: string;
+  freeTierNote: string;
+  setupInstructions: string;
+}
+
+export const ANSWER_PROVIDER_ORDER: readonly AnswerProviderId[] = [
+  "gemini",
+  "openrouter",
+];
+
+export const PROVIDER_SPECS: Record<AnswerProviderId, ProviderSpec> = {
+  gemini: {
+    id: "gemini",
+    label: "Google Gemini",
+    shortLabel: "Gemini",
+    model: "gemini-4-hydrogen",
+    modelDisplay: "Gemini Flash",
+    placeholder: "AIza...",
+    keyPrefix: "AIza",
+    docsUrl: "https://aistudio.google.com/app/apikey",
+    docsLabel: "aistudio.google.com/app/apikey",
+    altDocsUrl: "https://console.cloud.google.com/projectselector2/apis/credentials",
+    altDocsLabel: "Cloud Console Project Credentials",
+    freeTierNote: "Free tier · Voice STT + Screen Vision",
+    setupInstructions:
+      "Create your Gemini API key on a Phone, PC, or Desktop browser at AI Studio or Cloud Console (Gaming Mode blocks Google AI Studio).",
+  },
+  openrouter: {
+    id: "openrouter",
+    label: "OpenRouter",
+    shortLabel: "OpenRouter",
+    model: "openrouter/free",
+    modelDisplay: "OpenRouter Free Vision",
+    placeholder: "sk-or-...",
+    keyPrefix: "sk-or-",
+    docsUrl: "https://openrouter.ai/settings/keys",
+    docsLabel: "openrouter.ai/settings/keys",
+    freeTierNote: "Free tier ($0 router) · Screen Vision Included",
+    setupInstructions:
+      "Create a free OpenRouter key on a Phone or PC at openrouter.ai/settings/keys ($0 free router works without a card), then scan QR or paste sk-or-... below.",
+  },
+};
+
+export interface ProviderStatusEntry {
+  has_key: boolean;
+  key_masked: string;
+  label: string;
+  model_display: string;
+}
 
 export const STYLE_OPTION_INFO = [
   {
@@ -88,6 +150,8 @@ export interface PluginSettingsData {
   voice_activation_mode: "push_to_talk" | "continuous";
   screen_vision_enabled: boolean;
   search_grounding_enabled: boolean;
+  active_answer_provider?: AnswerProviderId;
+  provider_status?: Partial<Record<AnswerProviderId, ProviderStatusEntry>>;
   last_focused_id?: string;
   has_api_key?: boolean;
   key_masked?: string;
@@ -101,6 +165,7 @@ export interface PluginSettingsPatch {
   voice_activation_mode?: "push_to_talk" | "continuous";
   screen_vision_enabled?: boolean;
   search_grounding_enabled?: boolean;
+  active_answer_provider?: AnswerProviderId;
   last_focused_id?: string;
   account_profile?: Partial<AccountProfile>;
 }
@@ -115,6 +180,9 @@ export interface TipData {
   usedSearch?: boolean;
   searchSources?: string[];
   searchNote?: string;
+  providerId?: AnswerProviderId;
+  providerLabel?: string;
+  fallbackNote?: string;
   gameTitle?: string;
   transcript?: string;
 }
@@ -151,6 +219,7 @@ export interface ActiveGameInfo {
 
 export interface WifiInfo {
   active: boolean;
+  provider?: AnswerProviderId;
   url: string;
   pin: string;
   qr_rows: string[];

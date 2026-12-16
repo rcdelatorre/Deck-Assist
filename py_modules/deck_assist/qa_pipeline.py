@@ -1,4 +1,4 @@
-"""Gemini transcription, multimodal fallback, and Stage 1/2 tip generation helpers."""
+"""Voice transcription, multi-provider Q&A routing with bidirectional fallback, and Stage 1/2 grounding."""
 
 import asyncio
 import base64
@@ -12,7 +12,7 @@ from .audio_dsp import (
     has_speech_in_pcm,
     pcm16_to_wav,
 )
-from .config_loader import GEMINI_CONFIG
+from .config_loader import GEMINI_CONFIG, get_provider_spec, normalize_provider_id
 from .gemini_client import (
     GeminiClient,
     TIP_RESPONSE_SCHEMA,
@@ -27,6 +27,7 @@ from .gemini_client import (
     normalize_profile_fields,
     normalize_tip,
 )
+from .prompting import build_fallback_note, format_provider_error
 from .search_grounding import (
     extract_json_object,
     gather_free_live_context,
@@ -164,6 +165,49 @@ def extract_transcript_from_voice_json(raw: str) -> str:
     return ""
 
 
+def _resolve_answer_provider(
+    settings_data: Dict[str, Any],
+    openai_compat: Optional[Any],
+    explicit_provider: Optional[str] = None,
+) -> str:
+    pid = normalize_provider_id(
+        explicit_provider or settings_data.get("active_answer_provider", "gemini")
+    )
+    if pid != "gemini" and openai_compat is not None:
+        has_key_fn = getattr(openai_compat, "has_key", None)
+        if callable(has_key_fn) and has_key_fn(pid):
+            return pid
+    return "gemini"
+
+
+def _has_gemini_key(gemini: Any) -> bool:
+    get_key_fn = getattr(gemini, "_get_api_key", None)
+    if callable(get_key_fn):
+        try:
+            return bool(str(get_key_fn() or "").strip())
+        except Exception:
+            return False
+    return gemini is not None
+
+
+def _resolve_fallback_provider(
+    primary_provider: str,
+    gemini: Any,
+    openai_compat: Optional[Any],
+    err_msg: str,
+) -> Optional[str]:
+    if primary_provider == "openrouter":
+        return "gemini" if _has_gemini_key(gemini) else None
+    if primary_provider == "gemini":
+        if is_auth_error(err_msg):
+            return None
+        if openai_compat is not None:
+            has_key_fn = getattr(openai_compat, "has_key", None)
+            if callable(has_key_fn) and has_key_fn("openrouter"):
+                return "openrouter"
+    return None
+
+
 async def _call_model_turn(
     gemini: Any,
     parts: list,
@@ -171,7 +215,20 @@ async def _call_model_turn(
     json_mode: bool,
     schema: Optional[Dict[str, Any]],
     total_budget_sec: Optional[float],
+    openai_compat: Optional[Any] = None,
+    answer_provider: str = "gemini",
+    include_search_field: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
+    if answer_provider != "gemini" and openai_compat is not None:
+        raw = await asyncio.to_thread(
+            openai_compat.call_answer_sync,
+            answer_provider,
+            parts,
+            sys_instr,
+            include_search_field,
+            float(total_budget_sec or 14.0),
+        )
+        return (raw, {"provider": answer_provider})
     with_meta = getattr(gemini, "call_model_with_meta_sync", None)
     if callable(with_meta):
         return await asyncio.to_thread(
@@ -192,7 +249,68 @@ async def _call_model_turn(
         schema,
         total_budget_sec,
     )
-    return (raw, {})
+    return (raw, {"provider": "gemini"})
+
+
+async def _call_model_turn_with_fallback(
+    gemini: Any,
+    parts: list,
+    sys_instr: str,
+    json_mode: bool,
+    schema: Optional[Dict[str, Any]],
+    total_budget_sec: Optional[float],
+    openai_compat: Optional[Any] = None,
+    answer_provider: str = "gemini",
+    include_search_field: bool = False,
+    on_status: Optional[Callable[[str], None]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    primary_label = str(get_provider_spec(answer_provider).get("shortLabel") or answer_provider)
+    try:
+        raw, meta = await _call_model_turn(
+            gemini,
+            parts,
+            sys_instr,
+            json_mode,
+            schema,
+            total_budget_sec,
+            openai_compat=openai_compat,
+            answer_provider=answer_provider,
+            include_search_field=include_search_field,
+        )
+        resolved_meta = dict(meta or {})
+        resolved_meta["provider"] = answer_provider
+        resolved_meta["provider_label"] = primary_label
+        resolved_meta["fallback_note"] = ""
+        return (raw, resolved_meta)
+    except Exception as primary_exc:
+        primary_msg = str(primary_exc)
+        fallback_pid = _resolve_fallback_provider(answer_provider, gemini, openai_compat, primary_msg)
+        if not fallback_pid:
+            raise
+        fallback_label = str(get_provider_spec(fallback_pid).get("shortLabel") or fallback_pid)
+        if on_status is not None:
+            on_status(f"{primary_label} unavailable — falling back to {fallback_label}...")
+        try:
+            raw_fb, meta_fb = await _call_model_turn(
+                gemini,
+                parts,
+                sys_instr,
+                json_mode,
+                schema,
+                total_budget_sec,
+                openai_compat=openai_compat,
+                answer_provider=fallback_pid,
+                include_search_field=include_search_field,
+            )
+            resolved_meta = dict(meta_fb or {})
+            resolved_meta["provider"] = fallback_pid
+            resolved_meta["provider_label"] = fallback_label
+            resolved_meta["fallback_note"] = build_fallback_note(answer_provider, fallback_pid, primary_msg)
+            return (raw_fb, resolved_meta)
+        except Exception as fallback_exc:
+            p_err = format_provider_error(primary_msg, primary_label)
+            f_err = format_provider_error(str(fallback_exc), fallback_label)
+            raise RuntimeError(f"{p_err} Fallback to {fallback_label} also failed: {f_err}") from fallback_exc
 
 
 async def _fetch_live_context_for_turn(
@@ -233,6 +351,9 @@ async def _run_text_pass(
     live_ctx: Optional[Dict[str, Any]] = None,
     search_unavailable: bool = False,
     search_note: str = "",
+    openai_compat: Optional[Any] = None,
+    answer_provider: Optional[str] = None,
+    on_status: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     resolved_title = ctx["title"]
     is_game = bool(ctx["is_game"])
@@ -282,13 +403,22 @@ async def _run_text_pass(
     else:
         active_schema = schema or TIP_RESPONSE_SCHEMA
 
-    raw_out, _meta = await _call_model_turn(
+    resolved_provider = _resolve_answer_provider(settings_data, openai_compat, answer_provider)
+    if on_status is not None:
+        provider_label = str(get_provider_spec(resolved_provider).get("shortLabel") or resolved_provider)
+        on_status(f"Fetching {provider_label} response...")
+
+    raw_out, turn_meta = await _call_model_turn_with_fallback(
         gemini,
         parts,
         sys_instr,
         True,
         active_schema,
         total_budget_sec,
+        openai_compat=openai_compat,
+        answer_provider=resolved_provider,
+        include_search_field=bool(allow_retry_flag),
+        on_status=on_status,
     )
     return normalize_tip(
         raw_out,
@@ -298,6 +428,9 @@ async def _run_text_pass(
         used_search=has_live,
         search_sources=sources,
         search_note="" if has_live else search_note,
+        provider_id=str(turn_meta.get("provider") or resolved_provider),
+        provider_label=str(turn_meta.get("provider_label") or get_provider_spec(resolved_provider).get("shortLabel") or "Gemini"),
+        fallback_note=str(turn_meta.get("fallback_note") or ""),
     )
 
 
@@ -318,6 +451,8 @@ async def escalate_search_from_existing_tip(
     prefer_game_news: bool = False,
     on_status: Optional[Callable[[str], None]] = None,
     record_history: bool = True,
+    openai_compat: Optional[Any] = None,
+    answer_provider: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Escalate an already-generated tip through free live APIs, disclosing cleanly if lookup fails."""
     live_ctx = await _fetch_live_context_for_turn(
@@ -344,6 +479,9 @@ async def escalate_search_from_existing_tip(
             question_prefix=question_prefix,
             allow_retry_flag=False,
             live_ctx=live_ctx,
+            openai_compat=openai_compat,
+            answer_provider=answer_provider,
+            on_status=on_status,
         )
     elif is_search_stub_tip(str(existing_tip.get("tip") or "")):
         tip_out = await _run_text_pass(
@@ -364,6 +502,9 @@ async def escalate_search_from_existing_tip(
             live_ctx=None,
             search_unavailable=True,
             search_note=UNVERIFIED_SEARCH_NOTE,
+            openai_compat=openai_compat,
+            answer_provider=answer_provider,
+            on_status=on_status,
         )
     else:
         tip_out = dict(existing_tip)
@@ -394,8 +535,10 @@ async def run_text_qa_turn(
     force_search: bool = False,
     prefer_game_news: bool = False,
     on_status: Optional[Callable[[str], None]] = None,
+    openai_compat: Optional[Any] = None,
+    answer_provider: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], bool]:
-    """Execute text-based Q&A against Gemini with vision gating and two-stage Search grounding."""
+    """Execute text-based Q&A against selected Answer AI provider with vision gating and Search grounding."""
     resolved_title = ctx["title"]
     is_game = bool(ctx["is_game"])
     has_vision = bool(shot_b64 and vision_enabled)
@@ -433,6 +576,9 @@ async def run_text_qa_turn(
             live_ctx=live_ctx,
             search_unavailable=not has_live,
             search_note="" if has_live else UNVERIFIED_SEARCH_NOTE,
+            openai_compat=openai_compat,
+            answer_provider=answer_provider,
+            on_status=on_status,
         )
     else:
         tip_data = await _run_text_pass(
@@ -450,6 +596,9 @@ async def run_text_qa_turn(
             total_budget_sec=total_budget_sec,
             question_prefix=question_prefix,
             allow_retry_flag=can_retry_search,
+            openai_compat=openai_compat,
+            answer_provider=answer_provider,
+            on_status=on_status,
         )
         if can_retry_screen and tip_data.get("needsScreen"):
             return (tip_data, True)
@@ -471,6 +620,8 @@ async def run_text_qa_turn(
                 prefer_game_news=is_game,
                 on_status=on_status,
                 record_history=False,
+                openai_compat=openai_compat,
+                answer_provider=answer_provider,
             )
 
     if can_retry_screen and tip_data.get("needsScreen"):
@@ -553,7 +704,14 @@ async def run_multimodal_voice_qa_turn(
     if not cleaned_mm or "[inaudible]" in cleaned_mm.lower() or len(cleaned_mm) < 2:
         return (None, "", False)
 
-    tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision)
+    tip_data = normalize_tip(
+        raw,
+        resolved_title,
+        is_game=is_game,
+        used_vision=has_vision,
+        provider_id="gemini",
+        provider_label="Gemini",
+    )
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, cleaned_mm, True)
     will_escalate_search = can_retry_search and (

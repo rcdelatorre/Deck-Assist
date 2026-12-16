@@ -10,6 +10,7 @@ __all__ = [
     "live_ws",
     "native_capture",
     "open_web_apis",
+    "openai_compat_client",
     "prompting",
     "public_http",
     "qa_pipeline",

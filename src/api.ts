@@ -1,8 +1,29 @@
 import { callable } from "@decky/api";
-import type { ActiveGameInfo, PluginSettingsData, TipData, VoiceStatePayload } from "./types";
+import type { ActiveGameInfo, AnswerProviderId, PluginSettingsData, TipData, VoiceStatePayload } from "./types";
 
 export const getSettings = callable<[], PluginSettingsData>("get_settings");
 export const saveSettings = callable<[PluginSettingsData], { ok: boolean }>("save_settings");
+
+export const saveAndVerifyProviderKey = callable<
+  [string, string],
+  {
+    ok: boolean;
+    provider?: AnswerProviderId;
+    key_masked?: string;
+    provider_status?: PluginSettingsData["provider_status"];
+    active_answer_provider?: AnswerProviderId;
+    error?: string;
+  }
+>("save_and_verify_provider_key");
+export const clearProviderKey = callable<
+  [string],
+  {
+    ok: boolean;
+    provider?: AnswerProviderId;
+    provider_status?: PluginSettingsData["provider_status"];
+    active_answer_provider?: AnswerProviderId;
+  }
+>("clear_provider_key");
 
 export const saveAndVerifyApiKey = callable<
   [string],
@@ -11,13 +32,22 @@ export const saveAndVerifyApiKey = callable<
 export const clearApiKey = callable<[], { ok: boolean }>("clear_api_key");
 
 export const startWifiKeyReceiver = callable<
-  [],
-  { ok: boolean; url?: string; pin?: string; qr_rows?: string[]; expires_in_sec?: number; error?: string }
+  [string?],
+  { ok: boolean; provider?: AnswerProviderId; url?: string; pin?: string; qr_rows?: string[]; expires_in_sec?: number; error?: string }
 >("start_wifi_key_receiver");
 export const stopWifiKeyReceiver = callable<[], { ok: boolean }>("stop_wifi_key_receiver");
 export const getWifiReceiverStatus = callable<
   [],
-  { active: boolean; url: string; pin: string; qr_rows?: string[]; last_result: string; has_api_key: boolean; key_masked: string }
+  {
+    active: boolean;
+    provider?: AnswerProviderId;
+    url: string;
+    pin: string;
+    qr_rows?: string[];
+    last_result: string;
+    has_api_key: boolean;
+    key_masked: string;
+  }
 >("get_wifi_receiver_status");
 
 export const detectActiveGame = callable<[string, number, string], ActiveGameInfo>("detect_active_game");

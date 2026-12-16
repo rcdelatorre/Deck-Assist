@@ -1,11 +1,11 @@
-"""Gemini prompt construction, JSON schema definitions, response normalization, and error formatting."""
+"""Prompt construction, JSON schema definitions, response normalization, and provider error formatting."""
 
 from datetime import datetime, timezone
 import json
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
-from .config_loader import GEMINI_CONFIG
+from .config_loader import GEMINI_CONFIG, get_provider_spec, normalize_provider_id
 from .search_grounding import (
     clean_prose_fallback,
     extract_json_object,
@@ -137,14 +137,26 @@ def is_transient_error(err_msg: str) -> bool:
     )
 
 
-def format_gemini_error(err_msg: str) -> str:
+def format_provider_error(err_msg: str, provider_label: str = "Gemini") -> str:
+    label = str(provider_label or "Gemini").strip() or "Gemini"
     lower = str(err_msg or "").lower()
     if is_auth_error(err_msg):
-        return "Gemini API key was rejected. Check or replace your key in Gemini API Key settings."
+        settings_target = f"AI Setup ({label})"
+        return f"{label} API key was rejected. Check or replace your key in {settings_target}."
+    if (
+        has_http_code(err_msg, (402,))
+        or "need a subscription" in lower
+        or "payment required" in lower
+        or "insufficient balance" in lower
+    ):
+        return (
+            f"{label} returned a billing/credit error. "
+            "Switch Answer AI back to a free tier like Gemini or OpenRouter."
+        )
     if "unavailable" in lower or "high demand" in lower or "overloaded" in lower or has_http_code(err_msg, (503,)):
-        return "Gemini servers are temporarily busy (HTTP 503). Please try asking again in a few seconds."
+        return f"{label} servers are temporarily busy (HTTP 503). Please try asking again in a few seconds."
     if is_quota_error(err_msg):
-        return "Gemini rate limit reached (HTTP 429). Wait a few seconds and try again."
+        return f"{label} rate limit reached (HTTP 429). Wait a few seconds and try again."
     if any(
         tok in lower
         for tok in (
@@ -157,12 +169,66 @@ def format_gemini_error(err_msg: str) -> str:
             "unable to resolve",
         )
     ):
-        return "Unable to reach Gemini servers. Check your Steam Deck Wi-Fi connection and try again."
+        return f"Unable to reach {label} servers. Check your Steam Deck Wi-Fi connection and try again."
     if "timeout" in lower or "timed out" in lower or has_http_code(err_msg, (504,)):
-        return "Gemini took too long to respond. Tap Retry Last Question to try again."
+        return f"{label} took too long to respond. Tap Retry Last Question to try again."
     if any(tok in lower for tok in ("connection reset", "broken pipe", "remotedisconnected", "eof occurred")):
-        return "Connection to Gemini was interrupted. Tap Retry Last Question to try again."
+        return f"Connection to {label} was interrupted. Tap Retry Last Question to try again."
     return err_msg
+
+
+def format_gemini_error(err_msg: str) -> str:
+    return format_provider_error(err_msg, "Gemini")
+
+
+def _classify_failure_reason(err_msg: str) -> str:
+    lower = str(err_msg or "").lower()
+    if "empty" in lower or "no candidates" in lower:
+        return "returned an empty response"
+    if is_auth_error(err_msg):
+        return "key was rejected"
+    if (
+        has_http_code(err_msg, (402,))
+        or "need a subscription" in lower
+        or "payment required" in lower
+        or "insufficient balance" in lower
+    ):
+        return "billing/credit error"
+    if is_quota_error(err_msg):
+        return "rate-limited"
+    if "timeout" in lower or "timed out" in lower or has_http_code(err_msg, (504,)):
+        return "timed out"
+    if "unavailable" in lower or "high demand" in lower or "overloaded" in lower or has_http_code(err_msg, (503,)):
+        return "busy"
+    return "unavailable"
+
+
+def build_fallback_note(primary_id: str, fallback_id: str, err_msg: str = "") -> str:
+    """Build a concise user-facing attribution notice when an answer falls back across providers."""
+    p_id = normalize_provider_id(primary_id)
+    f_id = normalize_provider_id(fallback_id)
+    p_label = str(get_provider_spec(p_id).get("shortLabel") or p_id)
+    f_label = str(get_provider_spec(f_id).get("shortLabel") or f_id)
+    reason = _classify_failure_reason(err_msg)
+    return f"{p_label} {reason} — answered with {f_label}."
+
+
+def build_json_contract_appendix(include_search: bool = False) -> str:
+    schema_desc = GEMINI_CONFIG["schemas"]["tip"]["descriptions"]
+    fields = [
+        f'- "title": string — {schema_desc["title"]}',
+        f'- "tip": string — {schema_desc["tip"]}',
+        f'- "actionCue": string — {schema_desc["actionCue"]}',
+        f'- "category": string — {schema_desc["category"]}',
+        f'- "contextScope": string — {schema_desc["contextScope"]}',
+        f'- "needsScreen": boolean — {schema_desc["needsScreen"]}',
+    ]
+    if include_search and "needsWebSearch" in schema_desc:
+        fields.append(f'- "needsWebSearch": boolean — {schema_desc["needsWebSearch"]}')
+    return (
+        "OUTPUT FORMAT: Reply with a single valid JSON object ONLY (no markdown fences, no prose outside JSON) "
+        "containing these exact keys:\n" + "\n".join(fields)
+    )
 
 
 def pick_preferred_error(errors: List[Exception]) -> Exception:
@@ -364,21 +430,27 @@ def normalize_tip(
     used_search: bool = False,
     search_sources: Optional[List[str]] = None,
     search_note: str = "",
+    provider_id: str = "",
+    provider_label: str = "",
+    fallback_note: str = "",
 ) -> Dict[str, Any]:
     default_scope = "game" if is_game else "general"
     max_sources = int(GEMINI_CONFIG.get("searchGrounding", {}).get("maxSources", 3))
     resolved_sources = [str(s).strip()[:42] for s in (search_sources or []) if str(s).strip()][:max_sources]
     resolved_note = str(search_note or "").strip()
+    clean_pid = str(provider_id or "").strip()
+    clean_plabel = str(provider_label or "").strip()
+    clean_fallback_note = str(fallback_note or "").strip()
     parsed = extract_json_object(raw)
     if isinstance(parsed, dict):
         raw_scope = str(parsed.get("contextScope") or "").strip().lower()
         scope = raw_scope if raw_scope in ("game", "general") else default_scope
         raw_cat = str(parsed.get("category") or "").strip()
         category = raw_cat if raw_cat in VALID_CATEGORIES else "Answer"
-        return {
+        tip_obj: Dict[str, Any] = {
             "title": str(parsed.get("title") or "Deck Assist")[:72],
             "tip": str(parsed.get("tip") or raw)[:900],
-            "actionCue": str(parsed.get("actionCue") or "Tap Ask Gemini by Voice to follow up.")[:96],
+            "actionCue": str(parsed.get("actionCue") or "Tap Ask Deck Assist by Voice to follow up.")[:96],
             "category": category,
             "contextScope": scope,
             "usedVision": bool(used_vision),
@@ -389,18 +461,26 @@ def normalize_tip(
             "needsWebSearch": bool(parsed.get("needsWebSearch", False)),
             "gameTitle": game_title if is_game else "SteamOS Home",
         }
-    clean_fallback = clean_prose_fallback(raw) or str(raw or "")
-    return {
-        "title": "Assistant Response",
-        "tip": clean_fallback[:900],
-        "actionCue": "Tap Ask Gemini by Voice to follow up.",
-        "category": "Answer",
-        "contextScope": default_scope,
-        "usedVision": bool(used_vision),
-        "usedSearch": bool(used_search),
-        "searchSources": resolved_sources,
-        "searchNote": resolved_note,
-        "needsScreen": False,
-        "needsWebSearch": False,
-        "gameTitle": game_title if is_game else "SteamOS Home",
-    }
+    else:
+        clean_fallback = clean_prose_fallback(raw) or str(raw or "")
+        tip_obj = {
+            "title": "Assistant Response",
+            "tip": clean_fallback[:900],
+            "actionCue": "Tap Ask Deck Assist by Voice to follow up.",
+            "category": "Answer",
+            "contextScope": default_scope,
+            "usedVision": bool(used_vision),
+            "usedSearch": bool(used_search),
+            "searchSources": resolved_sources,
+            "searchNote": resolved_note,
+            "needsScreen": False,
+            "needsWebSearch": False,
+            "gameTitle": game_title if is_game else "SteamOS Home",
+        }
+    if clean_pid:
+        tip_obj["providerId"] = clean_pid
+    if clean_plabel:
+        tip_obj["providerLabel"] = clean_plabel
+    if clean_fallback_note:
+        tip_obj["fallbackNote"] = clean_fallback_note
+    return tip_obj

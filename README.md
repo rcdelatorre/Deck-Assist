@@ -2,7 +2,7 @@
 
 # Deck Assist
 
-**Your voice-first Gemini AI gaming companion right inside the Steam Deck Quick Access Menu (`•••`).**
+**Your voice-first AI gaming companion right inside the Steam Deck Quick Access Menu (`•••`).**
 
 [![Decky Loader](https://img.shields.io/badge/Decky%20Loader-API%20v1-38bdf8?style=flat-square)](https://decky.xyz)
 [![SteamOS](https://img.shields.io/badge/SteamOS-Gaming%20Mode%20%26%20Desktop-1e293b?style=flat-square)](https://store.steampowered.com/steamos)
@@ -26,7 +26,7 @@ It automatically understands **what game you are playing**, reads **SteamOS hard
 - [Granular Installation Guide (No Coding Required)](#granular-installation-guide-no-coding-required)
   - [Method 1: Install Directly on Steam Deck (Easiest Manual Install)](#method-1-install-directly-on-steam-deck-easiest-manual-install)
   - [Method 2: Install Using Desktop Mode File Manager](#method-2-install-using-desktop-mode-file-manager)
-- [First-Time Setup: Connecting Your Free Gemini API Key](#first-time-setup-connecting-your-free-gemini-api-key)
+- [First-Time Setup: Voice Engine Key & Optional Answer AI](#first-time-setup-voice-engine-key--optional-answer-ai)
 - [How to Use Deck Assist While Gaming](#how-to-use-deck-assist-while-gaming)
 - [Customizing Style, Spoilers, Mic & Screen Vision](#customizing-style-spoilers-mic--screen-vision)
 - [Troubleshooting & Frequently Asked Questions](#troubleshooting--frequently-asked-questions)
@@ -38,13 +38,14 @@ It automatically understands **what game you are playing**, reads **SteamOS hard
 
 ## Key Features
 
-- **Hands-Free Voice Q&A Inside `•••` Menu**: Tap **Ask Gemini by Voice**, speak naturally, see live transcribed words in real time, and tap **Stop & Send**.
-- **Smart Screen Vision (Auto-Peek)**: When you ask *"What is this icon?"* or *"How do I beat this boss?"*, Deck Assist detects that visual context is needed, briefly tucks away the Quick Access Menu so it doesn't cover your game or blur your Steam Library, captures one clean frame, and reopens automatically. General questions skip the peek completely.
+- **Hands-Free Voice Q&A Inside `•••` Menu**: Tap **Ask Deck Assist by Voice**, speak naturally, see live transcribed words in real time, and tap **Stop & Send**.
+- **Voice + Multi-Provider Free Vision Answer AI**: A free **Google Gemini** API key powers voice transcription out of the box (and handles answers automatically). You can optionally add a free-tier vision key for **OpenRouter** (`openrouter/free`) inside **AI Setup** and switch Answer AI providers anytime. When both keys are configured, Deck Assist automatically falls back bidirectionally (**OpenRouter ↔ Gemini**) on transient failures/empty responses and displays an inline notice showing which provider answered (without altering your saved preference).
+- **Smart Screen Vision (Auto-Peek)**: When you ask *"What is this icon?"* or *"How do I beat this boss?"*, every supported Answer AI provider supports screen vision: Deck Assist briefly tucks away the Quick Access Menu so it doesn't cover your game or blur your Steam Library, captures one clean frame, and reopens automatically. General questions skip the peek completely.
 - **Smart Web Search (100% Free Public APIs)**: Grounds answers with live **Steam Store, Steam News, Steam Concurrent Players, ProtonDB, Wikipedia, and Hacker News** public JSON APIs **only** when a question needs recent patches, prices, player counts, ProtonDB compatibility, or real-world facts—zero search API keys or paid grounding tiers required.
 - **Game & Hardware Context Awareness**: Detects running Steam games, non-Steam shortcuts, Proton runtime, achievements, playtime, FPS cap, battery percentage, and APU temperature.
 - **Spoiler Guard**: Choose **Strict (No Spoilers)**, **Balanced**, or **Full Walkthrough** so you never get late-game story or boss spoilers unless you want them.
-- **Assistant Styles**: Switch between **Concise HUD** (ultra-short 3-second callouts), **Tactical** (dodge timings, counters, builds), and **Lore & Secrets**.
-- **Phone QR-Code Wi-Fi Setup**: Steam Gaming Mode's built-in browser blocks Google AI Studio's API key page. Deck Assist spins up a temporary local Wi-Fi web page with a QR code so you can paste your key from your phone or PC in seconds.
+- **Assistant Styles**: Switch between **Concise HUD** (3-second callouts), **Tactical**, **Step-by-Step**, **Build & Numbers**, **Beginner Coach**, **Deck & Controls**, and **Lore & Secrets**.
+- **Phone QR-Code Wi-Fi Setup**: Steam Gaming Mode's built-in browser blocks provider API key consoles. Deck Assist spins up a temporary local Wi-Fi web page with a QR code so you can paste any provider key from your phone or PC in seconds.
 - **100% Controller Friendly**: Smart D-Pad and joystick auto-centering keeps every control—including the bottom `Detected Steam Context` card and long reading responses—comfortably visible above SteamOS's persistent bottom bar.
 - **Zero Python Dependencies**: Runs completely on SteamOS's built-in Python 3.11 standard library—no extra `pip` installs or fragile native wheels.
 
@@ -53,8 +54,15 @@ It automatically understands **what game you are playing**, reads **SteamOS hard
 ## Before You Start: What You Need
 
 1. A **Steam Deck** (LCD or OLED) running SteamOS with **[Decky Loader](https://decky.xyz)** already installed.
-2. A **free Google Gemini API key** (starts with `AIza...`) from [Google AI Studio](https://aistudio.google.com/app/apikey).
-3. Your Steam Deck and phone/PC connected to the **same home Wi-Fi network** (only needed once during initial key setup).
+2. A **free Google Gemini API key** (starts with `AIza...`) from [Google AI Studio](https://aistudio.google.com/app/apikey). **Required** for voice speech-to-text—and works as your complete Voice + Answer assistant on its own.
+3. *(Optional)* A free-tier vision-capable Answer AI key if you want another model to answer your transcribed voice questions:
+
+| Provider | Model Used | Free Tier & Screen Vision | Where to Create a Key |
+| --- | --- | --- | --- |
+| **Google Gemini** *(Voice + Default Answer)* | `gemini-4-hydrogen` / `gemini-3.1-flash-lite` | Free tier · Voice STT + Screen Vision | [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey) |
+| **OpenRouter** *(Optional Answer AI)* | `openrouter/free` | Free `$0` router · Screen Vision Included | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) |
+
+4. Your Steam Deck and phone/PC connected to the **same home Wi-Fi network** (for QR-code key transfer).
 
 ---
 
@@ -84,7 +92,7 @@ Follow every step below in order. You do **not** need a keyboard, mouse, or term
    - Confirm installation when prompted.
 5. **Open Deck Assist**
    - Press **`•••`** → **Decky (Plug icon)** → **Deck Assist**.
-   - You should immediately see the **Ask Gemini by Voice** button and **Gemini API Key** section.
+   - You should immediately see the **Ask Deck Assist by Voice** button and the unified **AI Setup** section (**Gemini** / **OpenRouter**).
 
 ### Method 2: Install Using Desktop Mode File Manager
 
@@ -101,29 +109,30 @@ If you prefer copying the folder manually:
 
 ---
 
-## First-Time Setup: Connecting Your Free Gemini API Key
+## First-Time Setup: Voice Engine Key & Optional Answer AI
 
-> **Why use a phone or PC?**
-> Steam Gaming Mode's built-in browser throws a *"Failed to list API keys: permission denied"* error on Google AI Studio. Deck Assist solves this cleanly with a built-in QR code Wi-Fi setup page.
+> **Why is Gemini required even if I use another Answer AI?**
+> Deck Assist is a voice-first assistant. Your **Gemini** key transcribes spoken microphone audio quickly with zero paid add-ons (and answers questions out of the box). If you add a free key for **OpenRouter**, Gemini handles voice input and forwards your question (plus screen vision if needed) to OpenRouter. Voice capture stays locked until your Gemini key is saved.
 
 1. Make sure your Steam Deck and your **phone or PC** are on the **same Wi-Fi network**.
 2. On your Steam Deck, open **`•••`** → **Decky** → **Deck Assist**.
-3. Scroll down to **Gemini API Key** and press **A** on **Wi-Fi Key Setup (QR)**.
-   - A QR code and a local Wi-Fi link (e.g., `http://192.168.1.42:54321/?pin=123456`) will appear.
+3. Under **AI Setup** (with **Gemini** selected), press **A** on **Wi-Fi Key Setup (QR)**.
+   - A QR code and a local Wi-Fi link (e.g., `http://192.168.1.42:54321/?pin=123456&provider=gemini`) will appear.
 4. On your **phone**:
    - Point your camera at the QR code on your Steam Deck screen and tap the link (or type the URL into your browser).
    - Tap the link on that page to open **[Google AI Studio API Keys](https://aistudio.google.com/app/apikey)** (or **[Cloud Console Credentials](https://console.cloud.google.com/projectselector2/apis/credentials)** if you already have a Google Cloud key—make sure *Generative Language API* is enabled).
    - Sign in with Google, create/copy your `AIza...` key, return to the Deck Assist tab on your phone, paste the key, and tap **Verify & Save to Steam Deck**.
-5. Within 1–2 seconds, your Steam Deck will show **Gemini Key Active**, and the temporary Wi-Fi setup server closes automatically.
+5. Within 1–2 seconds, your Steam Deck will show **Gemini Active**, and the temporary Wi-Fi setup server closes automatically.
+6. *(Optional)* To answer with **OpenRouter**, switch to the **OpenRouter** tab inside **AI Setup** and follow the identical **Wi-Fi Key Setup (QR)** or password input flow using the OpenRouter link shown in the card.
 
-*(Prefer typing or pasting directly in Desktop Mode? You can also paste your `AIza...` key into the **Gemini API Key** text box right inside the plugin and press **Save & Verify Key**.)*
+*(Prefer typing or pasting directly in Desktop Mode? You can also paste any key into the password box inside the plugin and press **Save & Verify Key**.)*
 
 ---
 
 ## How to Use Deck Assist While Gaming
 
 1. While playing a game (or browsing SteamOS Home/Library), press **`•••`** → **Decky** → **Deck Assist**.
-2. Press **A** on **Ask Gemini by Voice**.
+2. Press **A** on **Ask Deck Assist by Voice**.
 3. Speak your question into the Steam Deck microphone (you'll see the **mic meter** move and **live words** appear as you talk).
    - Tap **Retry Voice** if you stumbled over a word and want to start the recording over cleanly.
 4. Press **A** on **Stop & Send**.
@@ -168,10 +177,11 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 </details>
 
 <details>
-<summary><strong>3. "Gemini servers are temporarily busy (HTTP 503)" or rate limit (HTTP 429)</strong></summary>
+<summary><strong>3. "Gemini / provider servers are temporarily busy (HTTP 503)" or empty response</strong></summary>
 
-- Deck Assist automatically retries and fails over between Gemini models (`gemini-4-hydrogen` and `gemini-3.1-flash-lite`). Wait 5–10 seconds and ask again if Google's servers are experiencing a brief traffic spike.
-- **Note on Smart Web Search**: Smart Web Search uses **100% free, zero-key public JSON APIs** (**Steam Store, Steam News, Steam Concurrent Players, ProtonDB, Wikipedia, and Hacker News**) instead of paid Google Search grounding—so it works seamlessly with free-tier Gemini API keys without consuming extra search quota.
+- **Automatic Bidirectional Fallback**: If **OpenRouter** returns an empty response or upstream error (after an automatic compatibility retry), Deck Assist falls back to **Gemini** automatically for that answer. Likewise, if **Gemini** hits a transient `429`/`503`/timeout outage and you have an OpenRouter key saved, it falls back to **OpenRouter** (never silently masking an invalid Gemini API key). Every response card displays the answering provider in its context header and shows an inline amber notice whenever fallback occurred, while keeping your saved **AI Setup** toggle untouched. If **OpenRouter** is selected before saving an OpenRouter key, Deck Assist routes directly to **Gemini**.
+- When using **Gemini** for answers, Deck Assist also hedges across Gemini models (`gemini-4-hydrogen` and `gemini-3.1-flash-lite`).
+- **Note on Smart Web Search**: Smart Web Search uses **100% free, zero-key public JSON APIs** (**Steam Store, Steam News, Steam Concurrent Players, ProtonDB, Wikipedia, and Hacker News**) instead of paid search grounding—so it works seamlessly across every supported provider without consuming search quota.
 
 </details>
 
@@ -179,14 +189,14 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 <summary><strong>4. Phone cannot open the Wi-Fi QR setup link</strong></summary>
 
 - Confirm your phone is connected to the **exact same Wi-Fi SSID** as your Steam Deck (and not on cellular data or an isolated guest network with AP client isolation enabled).
-- If your router blocks device-to-device traffic on LAN, switch to SteamOS Desktop Mode once and paste your `AIza...` key directly into the plugin's **Gemini API Key** input field.
+- If your router blocks device-to-device traffic on LAN, switch to SteamOS Desktop Mode once and paste your API key directly into the plugin's setup box.
 
 </details>
 
 <details>
-<summary><strong>5. Where is my API key stored?</strong></summary>
+<summary><strong>5. Where are my API keys stored?</strong></summary>
 
-- Locally on your Steam Deck inside `~/homebrew/settings/deck-assist/settings.json` with restrictive file permissions (`0600`). You can delete it anytime by tapping **Remove Key** inside the plugin.
+- Locally on your Steam Deck inside `~/homebrew/settings/deck-assist/settings.json` with restrictive file permissions (`0600`). You can delete any key anytime by tapping **Remove Gemini Key** or **Remove OpenRouter Key** inside **AI Setup**.
 
 </details>
 
@@ -194,7 +204,7 @@ Open the **Voice & Preferences** section (and tap **? Guide** in the header anyt
 
 ## Privacy & Security
 
-- **Direct-to-Gemini Architecture**: Your Steam Deck communicates directly with `generativelanguage.googleapis.com` over HTTPS/TLS. There is **no** intermediate third-party cloud server collecting your voice, screenshots, or API key.
+- **Direct-to-Provider Architecture**: Your Steam Deck communicates directly over HTTPS/TLS with your configured provider (`generativelanguage.googleapis.com` for Voice + Gemini answers, and optionally `openrouter.ai` when selected as Answer AI). There is **no** intermediate third-party cloud server collecting your voice, screenshots, or API keys.
 - **No Persistent Audio or Screenshots**: Recorded microphone audio is held only for the current question and deleted immediately after processing. Screen snapshots exist only in memory during visual questions and expire after 30 seconds.
 - **Hardened Wi-Fi Setup**: The temporary LAN setup server uses a random 6-digit PIN verified with constant-time comparison, locks out automatically after 8 invalid attempts, and shuts itself down on completion or after 5 minutes.
 
@@ -205,19 +215,19 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
 ## Architecture
 
 - **Frontend (`src/`)**: Modular TypeScript + React UI (`"strict": true`, `"noImplicitAny": true`) using `@decky/api` & `@decky/ui`:
-  - `src/index.tsx`, `src/api.ts`, `src/types.ts`, `src/state/qamStore.ts` — QAM entry point, Decky RPC bindings, shared types, and navigation/voice state store.
+  - `src/index.tsx`, `src/api.ts`, `src/types.ts`, `src/state/qamStore.ts` — QAM entry point, Decky RPC bindings, shared provider specs, and navigation/voice state store.
   - `src/hooks/useQamFocusNavigation.ts`, `src/hooks/useVoiceAssistantActions.ts`, `src/hooks/useWebAudioCapture.ts` — D-Pad focus restoration, voice turn lifecycle, and Web Audio capture fallback.
   - `src/components/` (`VoiceControlSection.tsx`, `ResponseCard.tsx`, `ApiKeySection.tsx`, `PreferencesSection.tsx`, `PreferencesGuideModal.tsx`, `SteamContextCard.tsx`, `Icons.tsx`) — Modular QAM panels and controller-navigable guide modal.
   - `src/utils/` (`audio.ts`, `qamScroll.ts`, `steamClient.ts`) — PCM/WAV encoding, smart QAM scroll clamping, and Steam client context extraction.
-- **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules driven by shared `gemini_config.json`:
-  - `gemini_client.py`, `http_pool.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` header), RFC 6455 Live WebSocket client & hedged model failover.
-  - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py`, `entity_extraction.py`, `public_http.py`, `live_gaming_apis.py`, `open_web_apis.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, smart live-intent gating, sequel-aware entity extraction & relevance scoring, thread-safe public HTTP/TTL cache & zero-key Steam/ProtonDB/Wikipedia/Hacker News live JSON enrichment, typed `VoiceState` state machine, and native subprocess PCM capture.
-  - `settings_store.py` — Atomic `0600` local settings persistence, key masking, and bounded conversation history.
+- **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules driven by shared `gemini_config.json` and `provider_config.json`:
+  - `gemini_client.py`, `openai_compat_client.py`, `http_pool.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` / Bearer headers), OpenAI-compatible SSE client for OpenRouter (`openrouter/free`) with reasoning exclusion, `response_format` retry stripping, and inline error inspection, RFC 6455 Live WebSocket client & hedged model failover.
+  - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py`, `entity_extraction.py`, `public_http.py`, `live_gaming_apis.py`, `open_web_apis.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, bidirectional **OpenRouter ↔ Gemini** per-turn fallback with provider attribution, smart live-intent gating, sequel-aware entity extraction & relevance scoring, thread-safe public HTTP/TTL cache & zero-key Steam/ProtonDB/Wikipedia/Hacker News live JSON enrichment, typed `VoiceState` state machine, and native subprocess PCM capture.
+  - `settings_store.py` — Atomic `0600` local multi-provider settings persistence, key masking, and bounded conversation history.
   - `steam_context.py` — Steam library VDF/ACF, non-Steam `shortcuts.vdf`, `/proc` process detection, and `/sys` hardware telemetry.
   - `screen_vision.py` — 4-tier compositor capture (`kmsgrab`, PipeWire GStreamer, Wayland `grim`, X11), black-frame rejection, and visual-intent gating.
   - `audio_dsp.py` — PCM16 WAV framing, silence trimming, speech gate, gain scaling, and PipeWire/Pulse environment resolution.
-  - `wifi_key_server.py` & `qr_encoder.py` — Ephemeral PIN-locked LAN key receiver and pure-Python ISO/IEC 18004 QR generator.
-- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_entity_extraction.py`, `test_gemini_client.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
+  - `wifi_key_server.py` & `qr_encoder.py` — Ephemeral PIN-locked LAN key receiver (supporting any configured provider) and pure-Python ISO/IEC 18004 QR generator.
+- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_entity_extraction.py`, `test_gemini_client.py`, `test_openai_compat.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
 
 ---
 

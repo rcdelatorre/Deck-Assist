@@ -11,6 +11,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.8] - 2026-12-15
+
+### Added
+- **Multi-Provider Free Vision Answer AI Architecture (`provider_config.json`, `openai_compat_client.py`, `server/openAiCompatClient.ts`, `server/providerRouter.ts`)**:
+  - Kept **Google Gemini** as the mandatory Voice STT / baseline assistant while letting users optionally add a permanent, non-expiring, zero-card free-tier vision Answer AI key for **OpenRouter** (`openrouter/free`).
+  - Consolidated provider selection and key management into a unified **AI Setup** section with a clean **Gemini / OpenRouter** segmented toggle sharing one status card, **Wi-Fi Key Setup (QR)** (`?provider=...`), password field, and live key verification flow.
+  - Locked voice capture with clear UI guidance whenever the required Gemini key is missing—even if an OpenRouter key is saved.
+- **Bidirectional OpenRouter ↔ Gemini Fallback & Transparent Attribution (`qa_pipeline.py`, `prompting.py`, `server/providerRouter.ts`, `ResponseCard.tsx`, `QamResponseSection.tsx`)**:
+  - Added per-turn bidirectional fallback between **OpenRouter** and **Gemini**: when OpenRouter fails or returns empty after its compatibility retry, Deck Assist falls back automatically to Gemini; when Gemini encounters transient `429`/`503`/timeout failures (excluding Gemini API-key auth errors) and an OpenRouter key is configured, it falls back automatically to OpenRouter.
+  - Preserved the user's saved `active_answer_provider` preference on fallback and surfaced both the actual answering provider (`providerLabel`) in the response-card header and a prominent inline amber notice (`fallbackNote`) + live thinking status update whenever fallback occurs. Selecting **OpenRouter** without an OpenRouter key routes cleanly to **Gemini**.
+
+### Changed
+- **Steam Deck Identity & Iconography Refresh (`Icons.tsx`, `GeminiGlyph.tsx`, `exportPluginZip.ts`, `VoiceControlSection.tsx`)**:
+  - Replaced Gemini-only branding and the 4-point star emblem with a custom Steam Deck handheld + voice waveform mark across QAM UI, store banner, and icon assets.
+  - Renamed the primary voice trigger button from **Ask Gemini by Voice** to **Ask Deck Assist by Voice** and updated manifests, simulator copy, and documentation.
+
+### Fixed
+- **QAM Segmented Toggle Layout (`ApiKeySection.tsx`, `src/index.tsx`)**:
+  - Replaced Valve `.DialogButton` wrappers inside the **AI Setup** provider switcher with `<Focusable noFocusRing={true}>` inside a 50/50 CSS Grid (`.da-provider-track`), eliminating SteamOS `min-width` button clipping, text overlap, and focus ring overflow inside the narrow QAM panel.
+- **OpenRouter Empty-Response Hardening (`http_pool.py`, `openai_compat_client.py`, `server/openAiCompatClient.ts`)**:
+  - Inspected inline SSE/JSON `choices[0].error`, `message.refusal`, and `content_filter` stop reasons instead of silently ignoring them.
+  - Requested `"reasoning": {"effort": "none", "exclude": true}` with `max_tokens: 1400` for `openrouter/free` so reasoning models do not exhaust token budgets on hidden chain-of-thought without emitting final JSON, and automatically stripped `response_format` / `reasoning` on `400`/`422`/empty/refusal compatibility retries.
+
+---
+
 ## [1.0.7] - 2026-12-14
 
 ### Fixed
