@@ -13,7 +13,7 @@ from .prompting import normalize_profile_fields
 
 # BEGIN_DEFAULT_SETTINGS
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "mic_sensitivity": 68,
+    "mic_sensitivity": 75,
     "voice_activation_mode": "push_to_talk",
     "screen_vision_enabled": True,
     "search_grounding_enabled": True,
