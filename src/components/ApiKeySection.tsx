@@ -191,6 +191,7 @@ export function ApiKeySection({
                   : ready
                   ? "Key saved"
                   : "Optional · Add";
+
               return (
                 <Focusable
                   key={pid}
@@ -239,6 +240,7 @@ export function ApiKeySection({
                       {spec.shortLabel}
                     </span>
                   </div>
+
                   <div
                     style={{
                       marginTop: 2,
@@ -257,6 +259,7 @@ export function ApiKeySection({
               );
             })}
           </Focusable>
+
           <div style={{ marginTop: 6, paddingLeft: 2, fontSize: 10, color: "#94A3B8", lineHeight: 1.35 }}>
             {activeSpec.modelDisplay} · {activeSpec.freeTierNote}
           </div>
@@ -340,6 +343,7 @@ export function ApiKeySection({
               </div>
             </div>
           </PanelSectionRow>
+
           <PanelSectionRow>
             <div data-assist-focus="key-wifi" style={{ width: "100%" }}>
               <ButtonItem
@@ -351,7 +355,9 @@ export function ApiKeySection({
               </ButtonItem>
             </div>
           </PanelSectionRow>
+
           {isWifiForActive && wifiInfo && <QrReceiverCard wifiInfo={wifiInfo} cardRef={wifiCardRef} />}
+
           <PanelSectionRow>
             <div data-assist-focus="key-input" style={{ width: "100%" }}>
               <TextField
@@ -364,6 +370,7 @@ export function ApiKeySection({
               />
             </div>
           </PanelSectionRow>
+
           <PanelSectionRow>
             <div data-assist-focus="key-save" style={{ width: "100%" }}>
               <ButtonItem

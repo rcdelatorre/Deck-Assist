@@ -105,6 +105,7 @@ class NativeCaptureRunner:
     async def pcm_pipe_reader_loop(self, proc: Any) -> None:
         if proc is None or proc.stdout is None:
             return
+
         total_read = 0
         try:
             while self._is_recording():
@@ -116,20 +117,24 @@ class NativeCaptureRunner:
                             if proc.stderr is not None:
                                 err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.2)
                                 err_txt = err_bytes.decode("utf-8", errors="ignore").strip()
-                        except Exception:
+                        except (asyncio.TimeoutError, OSError):
                             pass
                         if self._logger is not None:
                             self._logger.warning(f"Audio pipe {self.backend} closed with 0 bytes: {err_txt[:160]}")
                     break
+
                 if not self._is_recording():
                     break
+
                 total_read += len(chunk)
                 self.pcm_buf.extend(chunk)
                 if len(self.pcm_buf) > 640000:
                     del self.pcm_buf[:-640000]
+
                 tail = bytes(self.pcm_buf[-1600:])
                 level, has_speech = compute_pcm_level_and_speech(tail, self._settings.get_gate_threshold())
                 self._on_level(level, has_speech)
+
                 if self.ws_audio_queue is not None:
                     if self.ws_audio_queue.full():
                         try:
@@ -140,6 +145,7 @@ class NativeCaptureRunner:
                         self.ws_audio_queue.put_nowait(chunk)
                     except asyncio.QueueFull:
                         pass
+
                 if self.new_audio_event is not None:
                     self.new_audio_event.set()
         except asyncio.CancelledError:
@@ -161,7 +167,7 @@ class NativeCaptureRunner:
                 if pair is not None:
                     try:
                         pair[1].close()
-                    except Exception:
+                    except (OSError, RuntimeError):
                         pass
                 return False
             reader, writer = pair
@@ -190,6 +196,7 @@ class NativeCaptureRunner:
                 try:
                     while ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
                         op, data = await ws_read_message(reader, on_ping=_on_ping)
+
                         if op == 0x8:
                             code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 0
                             reason = data[2:].decode("utf-8", errors="ignore") if len(data) > 2 else ""
@@ -197,9 +204,11 @@ class NativeCaptureRunner:
                                 self._logger.warning(f"Live WS closed by server ({code} {reason})")
                             ws_alive = False
                             break
+
                         if op == 0x9:
                             await _ws_send(0xA, data)
                             continue
+
                         if op in (0x1, 0x2):
                             msg = json.loads(data.decode("utf-8", errors="ignore"))
                             if "error" in msg:
@@ -207,9 +216,11 @@ class NativeCaptureRunner:
                                     self._logger.warning(f"Live WS server error: {msg.get('error')}")
                                 ws_alive = False
                                 break
+
                             sc = msg.get("serverContent") or {}
                             f_txt = str((sc.get("inputTranscription") or {}).get("text") or "")
                             i_txt = str((sc.get("interimInputTranscription") or {}).get("text") or "")
+
                             if not f_txt and not i_txt:
                                 mt_parts = (sc.get("modelTurn") or {}).get("parts") or []
                                 mt_txt = " ".join(
@@ -222,11 +233,13 @@ class NativeCaptureRunner:
                                     interim = ""
                                 else:
                                     continue
+
                             if f_txt:
                                 committed = join_transcript_piece(committed, f_txt)
                                 interim = ""
                             if i_txt:
                                 interim = join_transcript_piece("", i_txt)
+
                             combined = " ".join(join_transcript_piece(committed, interim).split()).strip()
                             if combined and self._is_recording() and capture_epoch == self._get_epoch():
                                 self._on_transcript(combined, capture_epoch)
@@ -239,6 +252,7 @@ class NativeCaptureRunner:
 
             recv_task = asyncio.create_task(_recv_loop())
             pcm_buf = bytearray()
+
             try:
                 if self.is_pipe and self.ws_audio_queue is not None:
                     while ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
@@ -247,6 +261,7 @@ class NativeCaptureRunner:
                                 pcm_buf.extend(self.ws_audio_queue.get_nowait())
                             except asyncio.QueueEmpty:
                                 break
+
                         if len(pcm_buf) < 640:
                             try:
                                 wait_sec = 0.015 if len(pcm_buf) > 0 else 0.06
@@ -255,12 +270,15 @@ class NativeCaptureRunner:
                                     pcm_buf.extend(chunk)
                             except asyncio.TimeoutError:
                                 pass
+
                         if not self._is_recording() or not ws_alive or capture_epoch != self._get_epoch():
                             break
                         if not pcm_buf:
                             continue
+
                         if len(pcm_buf) > 65536:
                             del pcm_buf[:-65536]
+
                         sens_now = self._settings.get_mic_sensitivity()
                         while len(pcm_buf) > 0 and ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
                             take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
@@ -281,6 +299,7 @@ class NativeCaptureRunner:
                         await asyncio.sleep(0.02)
                         if not self._is_recording() or capture_epoch != self._get_epoch() or not self.pcm_path:
                             break
+
                         chunk, read_offset = await asyncio.to_thread(
                             read_pcm_slice_sync, self.pcm_path, read_offset
                         )
@@ -288,10 +307,12 @@ class NativeCaptureRunner:
                             pcm_buf.extend(chunk)
                             if len(pcm_buf) > 65536:
                                 del pcm_buf[:-65536]
+
                             level, has_speech = compute_pcm_level_and_speech(
                                 bytes(pcm_buf[-1600:]), self._settings.get_gate_threshold()
                             )
                             self._on_level(level, has_speech)
+
                             sens_now = self._settings.get_mic_sensitivity()
                             while len(pcm_buf) >= 640 and ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
                                 take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
@@ -307,11 +328,13 @@ class NativeCaptureRunner:
                                     }
                                 }).encode("utf-8")
                                 await _ws_send(0x1, audio_msg)
+
                 if ws_alive and not self._is_recording():
                     try:
                         await _ws_send(0x1, json.dumps({"realtimeInput": {"audioStreamEnd": True}}).encode("utf-8"))
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError) as exc:
+                        if self._logger is not None and hasattr(self._logger, "debug"):
+                            self._logger.debug(f"Live WS audioStreamEnd skipped: {exc}")
                 return not self._is_recording()
             finally:
                 ws_alive = False
@@ -333,7 +356,7 @@ class NativeCaptureRunner:
             if writer is not None:
                 try:
                     writer.close()
-                except Exception:
+                except (OSError, RuntimeError):
                     pass
 
     async def _run_rest_preview_snapshot(self, pcm_bytes: bytes, capture_epoch: int) -> None:
@@ -380,7 +403,9 @@ class NativeCaptureRunner:
                 ws_completed = await ws_task
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                if self._logger is not None and hasattr(self._logger, "debug"):
+                    self._logger.debug(f"Live WS task exited with error, falling back to REST: {exc}")
                 ws_completed = False
 
             if ws_completed or not self._is_recording() or capture_epoch != self._get_epoch():
@@ -446,11 +471,11 @@ class NativeCaptureRunner:
             try:
                 proc.terminate()
                 await asyncio.wait_for(proc.wait(), timeout=0.8)
-            except Exception:
+            except (asyncio.TimeoutError, ProcessLookupError, OSError):
                 try:
                     proc.kill()
                     await asyncio.wait_for(proc.wait(), timeout=0.4)
-                except Exception:
+                except (asyncio.TimeoutError, ProcessLookupError, OSError):
                     pass
         await cancel_task_safely(self.pcm_reader_task)
         self.pcm_reader_task = None
@@ -522,6 +547,7 @@ class NativeCaptureRunner:
                 fd, tmp_path = tempfile.mkstemp(prefix="deck_assist_", suffix=".wav")
                 os.close(fd)
                 cmd.append(tmp_path)
+
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -531,13 +557,15 @@ class NativeCaptureRunner:
                     limit=262144,
                 )
                 await asyncio.sleep(0.02)
+
                 if proc.returncode is not None:
                     err_out = ""
                     try:
                         err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.3)
                         err_out = err_bytes.decode("utf-8", errors="ignore").strip()
-                    except Exception:
+                    except (asyncio.TimeoutError, OSError):
                         pass
+
                     last_err = f"{backend_name} exited ({proc.returncode}): {err_out[:120]}"
                     if self._logger is not None:
                         self._logger.warning(last_err)
@@ -547,6 +575,7 @@ class NativeCaptureRunner:
                         except OSError:
                             pass
                     continue
+
                 self.proc = proc
                 self.pcm_path = tmp_path
                 self.is_pipe = is_pipe
@@ -557,6 +586,7 @@ class NativeCaptureRunner:
                 self.ws_live_connected = False
                 self.ws_audio_queue = asyncio.Queue(maxsize=256) if is_pipe else None
                 self.new_audio_event = asyncio.Event()
+
                 if is_pipe:
                     self.pcm_reader_task = self._track_task(self.pcm_pipe_reader_loop(proc))
                 return (True, backend_name, "", False)

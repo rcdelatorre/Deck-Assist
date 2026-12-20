@@ -288,6 +288,240 @@ class SearchGroundingTests(unittest.TestCase):
         finally:
             tmpdir.cleanup()
 
+    def test_v109_vision_first_grounding_and_subject_escalation(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        try:
+            store = SettingsStore(os.path.join(tmpdir.name, "settings.json"))
+            history = ConversationHistory()
+            home_ctx = {"title": "SteamOS Home", "appid": 0, "is_game": False}
+            fake_shot = "AAAA"
+
+            # 1. Deictic live query on SteamOS Home with vision defers Stage-A,
+            #    uses detectedSubject even if model forgot needsWebSearch=true (safety net).
+            client_home_vision = RecordingGeminiClient(
+                [
+                    (
+                        json.dumps({
+                            "title": "Latest Patch",
+                            "tip": "Stardew Valley 1.5 added Ginger Island.",
+                            "actionCue": "Check updates",
+                            "category": "Answer",
+                            "contextScope": "game",
+                            "needsScreen": False,
+                            "needsWebSearch": False,
+                            "detectedSubject": "Stardew Valley",
+                        }),
+                        {},
+                    ),
+                    (
+                        json.dumps({
+                            "title": "Stardew Valley 1.6.15",
+                            "tip": "Stardew Valley 1.6.15 is the latest live Steam patch.",
+                            "actionCue": "Update via Steam",
+                            "category": "Answer",
+                            "contextScope": "game",
+                            "needsScreen": False,
+                        }),
+                        {},
+                    ),
+                ]
+            )
+            with patch(
+                "deck_assist.qa_pipeline.gather_free_live_context",
+                return_value={
+                    "contextBlock": "VERIFIED STEAM NEWS: Stardew Valley 1.6.15 released.",
+                    "sources": ["Steam News"],
+                },
+            ) as fetch_mock:
+                tip_out, needs_scr = asyncio.run(
+                    run_text_qa_turn(
+                        client_home_vision,
+                        store.data,
+                        history,
+                        home_ctx,
+                        "What is the latest patch for this game?",
+                        shot_b64=fake_shot,
+                        shot_mime="image/jpeg",
+                        vision_enabled=True,
+                        allow_screen_retry=False,
+                    )
+                )
+            self.assertFalse(needs_scr)
+            self.assertEqual(len(client_home_vision.calls), 2)
+            self.assertIn("detectedSubject", client_home_vision.calls[0]["schema"]["properties"])
+            self.assertIn("detectedSubject", client_home_vision.calls[0]["sys_instr"])
+            fetch_mock.assert_called_once_with(
+                "What is the latest patch for Stardew Valley?",
+                "Stardew Valley",
+                0,
+                True,
+                prefer_game_news=True,
+            )
+            self.assertIn('Visually identified subject on screen: "Stardew Valley"', client_home_vision.calls[1]["prompt"])
+            self.assertTrue(tip_out["usedSearch"])
+            self.assertEqual(tip_out["detectedSubject"], "Stardew Valley")
+
+            # 2. Cross-title overlay query while inside Elden Ring clears active_app_id for detectedSubject
+            elden_ctx = {"title": "Elden Ring", "appid": 1245620, "is_game": True}
+            client_cross = RecordingGeminiClient(
+                [
+                    (
+                        json.dumps({
+                            "title": "Checking",
+                            "tip": "Let me verify live info.",
+                            "actionCue": "Hold on",
+                            "category": "Answer",
+                            "contextScope": "general",
+                            "needsScreen": False,
+                            "needsWebSearch": True,
+                            "detectedSubject": "Attack on Titan 3",
+                        }),
+                        {},
+                    ),
+                    (
+                        json.dumps({
+                            "title": "Release Status",
+                            "tip": "Live public APIs show no verified Steam release for Attack on Titan 3.",
+                            "actionCue": "Check Steam Store",
+                            "category": "Answer",
+                            "contextScope": "general",
+                            "needsScreen": False,
+                        }),
+                        {},
+                    ),
+                ]
+            )
+            with patch(
+                "deck_assist.qa_pipeline.gather_free_live_context",
+                return_value={"contextBlock": "", "sources": []},
+            ) as fetch_cross:
+                tip_cross, _ = asyncio.run(
+                    run_text_qa_turn(
+                        client_cross,
+                        store.data,
+                        history,
+                        elden_ctx,
+                        "Is this game released?",
+                        shot_b64=fake_shot,
+                        shot_mime="image/jpeg",
+                        vision_enabled=True,
+                    )
+                )
+            fetch_cross.assert_called_once_with(
+                "Is Attack on Titan 3 released?",
+                "Attack on Titan 3",
+                0,
+                True,
+                prefer_game_news=True,
+            )
+            self.assertFalse(tip_cross["usedSearch"])
+            self.assertTrue(tip_cross.get("searchNote"))
+            self.assertEqual(tip_cross.get("detectedSubject"), "Attack on Titan 3")
+
+            # 3. Direct named query with screenshot still uses fast 1-call Stage-A path
+            client_direct = RecordingGeminiClient(
+                [
+                    (
+                        json.dumps({
+                            "title": "Patch 1.6.15",
+                            "tip": "Stardew Valley 1.6.15 is out now.",
+                            "actionCue": "Update game",
+                            "category": "Answer",
+                            "contextScope": "game",
+                            "needsScreen": False,
+                        }),
+                        {},
+                    ),
+                ]
+            )
+            with patch(
+                "deck_assist.qa_pipeline.gather_free_live_context",
+                return_value={"contextBlock": "VERIFIED STEAM NEWS: 1.6.15.", "sources": ["Steam News"]},
+            ) as fetch_direct:
+                tip_direct, _ = asyncio.run(
+                    run_text_qa_turn(
+                        client_direct,
+                        store.data,
+                        history,
+                        home_ctx,
+                        "What is the latest patch for Stardew Valley?",
+                        shot_b64=fake_shot,
+                        shot_mime="image/jpeg",
+                        vision_enabled=True,
+                    )
+                )
+            fetch_direct.assert_called_once()
+            self.assertEqual(len(client_direct.calls), 1)
+            self.assertTrue(tip_direct["usedSearch"])
+
+            # 4. Deictic live query WITHOUT shot yet defers Stage-A so needsScreen peek fires cleanly
+            client_peek = RecordingGeminiClient(
+                [
+                    (
+                        json.dumps({
+                            "title": "Checking screen",
+                            "tip": "Need to see the screen.",
+                            "actionCue": "Peeking screen",
+                            "category": "Answer",
+                            "contextScope": "general",
+                            "needsScreen": True,
+                        }),
+                        {},
+                    ),
+                ]
+            )
+            with patch("deck_assist.qa_pipeline.gather_free_live_context") as fetch_peek:
+                _tip_peek, wants_retry = asyncio.run(
+                    run_text_qa_turn(
+                        client_peek,
+                        store.data,
+                        history,
+                        home_ctx,
+                        "What is the latest patch for this game?",
+                        shot_b64="",
+                        vision_enabled=True,
+                        allow_screen_retry=True,
+                    )
+                )
+            fetch_peek.assert_not_called()
+            self.assertTrue(wants_retry)
+
+            # 5. Non-temporal visual question does NOT trigger live search escalation
+            client_visual = RecordingGeminiClient(
+                [
+                    (
+                        json.dumps({
+                            "title": "Buff Icon",
+                            "tip": "That shield icon indicates active guard boost.",
+                            "actionCue": "Keep guarding",
+                            "category": "Mechanics",
+                            "contextScope": "game",
+                            "needsScreen": False,
+                            "needsWebSearch": False,
+                            "detectedSubject": "Elden Ring",
+                        }),
+                        {},
+                    ),
+                ]
+            )
+            with patch("deck_assist.qa_pipeline.gather_free_live_context") as fetch_vis:
+                tip_vis, _ = asyncio.run(
+                    run_text_qa_turn(
+                        client_visual,
+                        store.data,
+                        history,
+                        elden_ctx,
+                        "What does this icon mean?",
+                        shot_b64=fake_shot,
+                        shot_mime="image/jpeg",
+                        vision_enabled=True,
+                    )
+                )
+            fetch_vis.assert_not_called()
+            self.assertFalse(tip_vis["usedSearch"])
+        finally:
+            tmpdir.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

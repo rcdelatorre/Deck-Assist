@@ -1,8 +1,6 @@
 import type { MutableRefObject } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Navigation, QuickAccessTab } from "@decky/ui";
 import {
-  captureCleanScreenSnapshot,
   completeVoiceAssist,
   getVoiceState,
   prepareWebVoiceAssist,
@@ -12,6 +10,7 @@ import {
   startNativeVoiceCapture,
   stopAndTranscribeNative,
 } from "../api";
+import { useScreenPeek } from "./useScreenPeek";
 import { useWebAudioCapture } from "./useWebAudioCapture";
 import { qamStore } from "../state/qamStore";
 import {
@@ -22,12 +21,6 @@ import {
   type TipData,
   type VoiceState,
 } from "../types";
-
-interface SideMenuControllerLike {
-  CloseSideMenus?: () => void;
-  OpenQuickAccessMenu?: (tab: number) => void;
-  IsAnySideMenuVisible?: () => boolean;
-}
 
 interface UseVoiceAssistantActionsOptions {
   mountedRef: MutableRefObject<boolean>;
@@ -66,11 +59,28 @@ export function useVoiceAssistantActions({
   const lastVoiceSeqRef = useRef<number>(qamStore.lastVoiceSeq);
   const initialVoiceHydratedRef = useRef<boolean>(qamStore.lastVoiceSeq > 0);
   const liveTranscriptRef = useRef<string>("");
-  const visionPeekRef = useRef<boolean>(false);
   const voicePollInflightRef = useRef<boolean>(false);
   const voiceActionEpochRef = useRef<number>(0);
   const resettingVoiceRef = useRef<boolean>(false);
   const retryingLastVoiceRef = useRef<boolean>(false);
+
+  const applyTipSuccess = useCallback((tipData: TipData, transcript?: string) => {
+    const nextTip: TipData = { ...tipData, transcript: transcript || undefined };
+    qamStore.canRetryLastVoice = false;
+    qamStore.pendingRetryTranscript = "";
+    setCanRetryLastVoice(false);
+    qamStore.responseTip = nextTip;
+    qamStore.responseError = null;
+    setResponseTip(nextTip);
+    setResponseError(null);
+  }, []);
+
+  const applyVoiceError = useCallback((message: string, retryable: boolean) => {
+    qamStore.canRetryLastVoice = retryable;
+    setCanRetryLastVoice(retryable);
+    qamStore.responseError = message;
+    setResponseError(message);
+  }, []);
 
   const { startWebCapture, resetWebCapture, stopAndPackWebAudio, disposeWebCapture } = useWebAudioCapture({
     mountedRef,
@@ -86,16 +96,19 @@ export function useVoiceAssistantActions({
     if (voicePollInflightRef.current) return;
     const reqEpoch = voiceActionEpochRef.current;
     voicePollInflightRef.current = true;
+
     getVoiceState()
       .then((vs) => {
         if (!mountedRef.current || reqEpoch !== voiceActionEpochRef.current) return;
         const seq = Number(vs.seq || 0);
         if (vs.backend) setVoiceBackend(vs.backend);
+
         if (vs.state === "recording") {
           if (recordingModeRef.current === "none") recordingModeRef.current = "native";
           qamStore.recordingMode = "native";
           qamStore.voiceState = "recording";
           setVoiceState("recording");
+
           if (typeof vs.mic_level === "number") setMicLevel(vs.mic_level);
           if (typeof vs.speech_detected === "boolean") setSpeechDetected(vs.speech_detected);
           if (typeof vs.live_transcript === "string") {
@@ -110,6 +123,7 @@ export function useVoiceAssistantActions({
           qamStore.recordingMode = "none";
           qamStore.voiceState = "thinking";
           setVoiceState("thinking");
+
           if (typeof vs.thinking_status === "string" && vs.thinking_status) {
             setThinkingStatus(vs.thinking_status);
           }
@@ -121,32 +135,24 @@ export function useVoiceAssistantActions({
             setVoiceState("idle");
           }
         }
+
         if (typeof vs.can_retry_last === "boolean" && recordingModeRef.current === "none" && qamStore.voiceState === "idle") {
           qamStore.canRetryLastVoice = vs.can_retry_last;
           setCanRetryLastVoice(vs.can_retry_last);
         }
+
         if (seq > lastVoiceSeqRef.current) {
           const shouldAutoScroll = initialVoiceHydratedRef.current;
           lastVoiceSeqRef.current = seq;
           qamStore.lastVoiceSeq = seq;
           initialVoiceHydratedRef.current = true;
+
           if (vs.tipData && !vs.error) {
-            const nextTip: TipData = { ...vs.tipData, transcript: vs.transcript || undefined };
-            qamStore.canRetryLastVoice = false;
-            qamStore.pendingRetryTranscript = "";
-            setCanRetryLastVoice(false);
-            qamStore.responseTip = nextTip;
-            qamStore.responseError = null;
-            setResponseTip(nextTip);
-            setResponseError(null);
+            applyTipSuccess(vs.tipData, vs.transcript);
             setPendingTranscript("");
             if (shouldAutoScroll) scrollResponseIntoView();
           } else if (vs.error) {
-            const retryable = Boolean(vs.can_retry_last);
-            qamStore.canRetryLastVoice = retryable;
-            setCanRetryLastVoice(retryable);
-            qamStore.responseError = vs.error;
-            setResponseError(vs.error);
+            applyVoiceError(vs.error, Boolean(vs.can_retry_last));
             setPendingTranscript("");
             if (shouldAutoScroll) scrollResponseIntoView();
           }
@@ -158,7 +164,7 @@ export function useVoiceAssistantActions({
       .finally(() => {
         voicePollInflightRef.current = false;
       });
-  }, [mountedRef, scrollResponseIntoView]);
+  }, [mountedRef, scrollResponseIntoView, applyTipSuccess, applyVoiceError]);
 
   useEffect(() => {
     if (isQuickAccessVisible && hasApiKey && voiceState === "idle") {
@@ -182,84 +188,12 @@ export function useVoiceAssistantActions({
     return () => window.clearInterval(pollId);
   }, [isQuickAccessVisible, voiceState, syncVoiceState]);
 
-  const captureUnobstructedScreenViaPeek = useCallback(async () => {
-    if (!Boolean(settingsRef.current?.screen_vision_enabled ?? true)) return;
-    if (visionPeekRef.current) return;
-
-    const nav = Navigation as unknown as SideMenuControllerLike;
-    const win = window as unknown as {
-      SteamUIStore?: { GetFocusedWindowInstance?: () => { MenuStore?: SideMenuControllerLike } };
-      MenuStore?: SideMenuControllerLike;
-    };
-    const menuStore = win.SteamUIStore?.GetFocusedWindowInstance?.()?.MenuStore || win.MenuStore || null;
-    const closeMenus = () => {
-      if (typeof nav?.CloseSideMenus === "function") {
-        nav.CloseSideMenus();
-        return true;
-      }
-      if (typeof menuStore?.CloseSideMenus === "function") {
-        menuStore.CloseSideMenus();
-        return true;
-      }
-      return false;
-    };
-    const reopenDeckyQam = () => {
-      const tab = (QuickAccessTab as unknown as { Decky?: number })?.Decky ?? 999;
-      if (typeof nav?.OpenQuickAccessMenu === "function") {
-        nav.OpenQuickAccessMenu(tab);
-        return true;
-      }
-      if (typeof menuStore?.OpenQuickAccessMenu === "function") {
-        menuStore.OpenQuickAccessMenu(tab);
-        return true;
-      }
-      return false;
-    };
-
-    const canPeek =
-      isQuickAccessVisible &&
-      (typeof nav?.CloseSideMenus === "function" || typeof menuStore?.CloseSideMenus === "function") &&
-      (typeof nav?.OpenQuickAccessMenu === "function" || typeof menuStore?.OpenQuickAccessMenu === "function");
-
-    if (!canPeek) {
-      await Promise.race([
-        captureCleanScreenSnapshot().catch(() => ({})),
-        new Promise<void>((r) => window.setTimeout(r, 1500)),
-      ]);
-      return;
-    }
-
-    visionPeekRef.current = true;
-    const closed = closeMenus();
-    try {
-      if (closed) {
-        const deadline = Date.now() + 260;
-        while (Date.now() < deadline && mountedRef.current) {
-          if (typeof menuStore?.IsAnySideMenuVisible === "function" && !menuStore.IsAnySideMenuVisible()) {
-            break;
-          }
-          await new Promise<void>((r) => window.setTimeout(r, 40));
-        }
-        await new Promise<void>((r) => window.setTimeout(r, 180));
-      }
-      await Promise.race([
-        captureCleanScreenSnapshot().catch(() => ({})),
-        new Promise<void>((r) => window.setTimeout(r, 1550)),
-      ]);
-    } finally {
-      reopenDeckyQam();
-      window.setTimeout(() => {
-        if (!mountedRef.current) return;
-        try {
-          if (typeof menuStore?.IsAnySideMenuVisible === "function" && !menuStore.IsAnySideMenuVisible()) {
-            reopenDeckyQam();
-          }
-        } catch {}
-        visionPeekRef.current = false;
-        scheduleFocusRestore("voice-btn");
-      }, 95);
-    }
-  }, [isQuickAccessVisible, mountedRef, scheduleFocusRestore, settingsRef]);
+  const captureUnobstructedScreenViaPeek = useScreenPeek({
+    mountedRef,
+    isQuickAccessVisible,
+    settingsRef,
+    scheduleFocusRestore,
+  });
 
   const stopAndSendVoice = useCallback(async () => {
     const mode = recordingModeRef.current;
@@ -387,24 +321,12 @@ export function useVoiceAssistantActions({
     setPendingTranscript("");
     setThinkingStatus("");
     if (finalRes?.ok && finalRes.tipData) {
-      const nextTip: TipData = {
-        ...finalRes.tipData,
-        transcript: finalRes.transcript || resolvedTranscript || undefined,
-      };
-      qamStore.canRetryLastVoice = false;
-      qamStore.pendingRetryTranscript = "";
-      setCanRetryLastVoice(false);
-      qamStore.responseTip = nextTip;
-      qamStore.responseError = null;
-      setResponseTip(nextTip);
-      setResponseError(null);
+      applyTipSuccess(finalRes.tipData, finalRes.transcript || resolvedTranscript);
     } else {
-      const retryable = Boolean(finalRes?.can_retry_last ?? resolvedTranscript);
-      qamStore.canRetryLastVoice = retryable;
-      setCanRetryLastVoice(retryable);
-      const errMsg = finalRes?.error || "Voice capture failed.";
-      qamStore.responseError = errMsg;
-      setResponseError(errMsg);
+      applyVoiceError(
+        finalRes?.error || "Voice capture failed.",
+        Boolean(finalRes?.can_retry_last ?? resolvedTranscript)
+      );
     }
     if (settingsRef.current?.has_api_key) {
       void prewarmLiveWs().catch(() => {});
@@ -418,6 +340,8 @@ export function useVoiceAssistantActions({
     refreshActiveGame,
     scrollResponseIntoView,
     captureUnobstructedScreenViaPeek,
+    applyTipSuccess,
+    applyVoiceError,
   ]);
 
   const handleVoiceToggle = useCallback(async () => {
@@ -584,25 +508,11 @@ export function useVoiceAssistantActions({
 
       if (!mountedRef.current) return;
       if (finalRes?.ok && finalRes.tipData) {
-        const nextTip: TipData = {
-          ...finalRes.tipData,
-          transcript: finalRes.transcript || qamStore.pendingRetryTranscript || undefined,
-        };
-        qamStore.canRetryLastVoice = false;
-        qamStore.pendingRetryTranscript = "";
-        setCanRetryLastVoice(false);
-        qamStore.responseTip = nextTip;
-        qamStore.responseError = null;
-        setResponseTip(nextTip);
-        setResponseError(null);
+        applyTipSuccess(finalRes.tipData, finalRes.transcript || qamStore.pendingRetryTranscript);
         scheduleFocusRestore("voice-btn");
       } else {
         const retryable = Boolean(finalRes?.can_retry_last);
-        qamStore.canRetryLastVoice = retryable;
-        setCanRetryLastVoice(retryable);
-        const errMsg = finalRes?.error || "Retry failed. Try asking again.";
-        qamStore.responseError = errMsg;
-        setResponseError(errMsg);
+        applyVoiceError(finalRes?.error || "Retry failed. Try asking again.", retryable);
         if (retryable) {
           scheduleFocusRestore("voice-retry-last");
         }
@@ -634,6 +544,8 @@ export function useVoiceAssistantActions({
     scrollResponseIntoView,
     captureUnobstructedScreenViaPeek,
     scheduleFocusRestore,
+    applyTipSuccess,
+    applyVoiceError,
   ]);
 
   return {

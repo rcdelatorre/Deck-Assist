@@ -11,6 +11,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.9] - 2026-12-20
+
+### Fixed
+- **Vision-First Live Grounding Parity (`entity_extraction.py`, `prompting.py`, `qa_pipeline.py`, `voice_session.py`, `server/entityExtraction.ts`, `server/liveSearchPipeline.ts`, `server/geminiHelpers.ts`, `server/geminiService.ts`)**:
+  - Added an optional, sanitized `detectedSubject` field to search-enabled response schemas (`gemini_config.json`, `config_loader.py`, `server/config.ts`, and OpenAI-compatible JSON contracts) so the vision model reports the exact visible game/app title when players ask deictic questions (e.g., *"what is the latest patch for this game?"*, *"is this game released?"*).
+  - Deferred Stage-A live search whenever a live/temporal question lacks an explicit named subject and either a screen snapshot is attached or a `needsScreen` peek is about to run—eliminating blind pre-vision lookups against `"this game"` or `"SteamOS Home"` while preserving the single-call Stage-A fast path for direct named queries.
+  - Routed Stage-B escalation and multimodal voice fallback through live Steam/ProtonDB/Wikipedia/HN APIs using `detectedSubject` (including a deterministic safety net if the model omits `needsWebSearch=true`), clearing `activeAppId` when the on-screen title differs from the running game and surfacing an unverified-lookup notice when public APIs return no match.
+
+### Changed
+- **Code Quality & Maintainability Cleanup (Pass A)**:
+  - Extracted pure Gemini and OpenAI-compatible SSE/payload parsing helpers out of `http_pool.py` into `py_modules/deck_assist/sse_parsers.py` (registered in `pythonBackend.ts`).
+  - Introduced an internal frozen `_TextPassContext` dataclass in `qa_pipeline.py` to eliminate repetitive 15-argument keyword forwarding across Q&A passes while keeping all public signatures unchanged.
+  - Deduplicated request-context parsing and transcript validation across Express routes in `server/geminiService.ts` via `parseAssistRequestContext` and `normalizeAndValidateTranscript`.
+  - Removed all `any` event handlers in `PreferencesGuideModal.tsx` with a strictly typed `GuideCard` component, renamed `_CLEAN_FALLBACK_STR` to `_clean_fallback_str` in `entity_extraction.py`, and synced `config_loader.py` `_FALLBACK_CONFIG` `detectedSubject` descriptions with `gemini_config.json`.
+- **Cold-Path Maintainability & Parity Cleanup (Pass B — Hot Paths Unchanged)**:
+  - Split `ResponseCard.tsx` into local stateless `RecordingView`, `ThinkingView`, and `TipContentView` sub-views while preserving exact refs, focus handlers, and inline styles.
+  - Extracted QAM Auto-Peek logic from `useVoiceAssistantActions.ts` into `src/hooks/useScreenPeek.ts` (registered in `frontendModules.ts`) and added shared `applyTipSuccess`/`applyVoiceError` state helpers—leaving the `50ms` live-transcription poll loop and `Promise.all` stop pipeline untouched.
+  - Unified duplicated cold-path multimodal fallback routing and `detectedSubject`-aware search escalation inside `voice_session.py` (`_finalize_multimodal_fallback`), closing the trigger-gate parity gap in `transcribe_and_assist`, reusing `_record_error`, and narrowing `wait_for` timeout catches to `asyncio.TimeoutError` without altering live capture or `get_voice_state()` hot paths.
+  - Narrowed OS, parsing, subprocess, and socket exception catches across `steam_context.py`, `screen_vision.py`, and `native_capture.py` (e.g., `KeyError`, `JSONDecodeError`, `OSError`, `ValueError`, `TypeError`, `struct.error`, `subprocess.SubprocessError`, `asyncio.TimeoutError`, `ProcessLookupError`) and added non-spammy debug logging via Decky's logger while preserving graceful SteamOS degradation.
+- **Human Readability Formatting Pass (Whitespace-Only)**:
+  - Added blank-line separation between logical phases, CSS selector blocks, and JSX sections across the densest Python backend and plugin frontend files (`native_capture.py`, `wifi_key_server.py`, `prompting.py`, `http_pool.py`, `qa_pipeline.py`, `voice_session.py`, `index.tsx`, `PreferencesGuideModal.tsx`, `ApiKeySection.tsx`, `PreferencesSection.tsx`, `ResponseCard.tsx`, and `useVoiceAssistantActions.ts`) with zero runtime or style changes.
+- **Expanded End-to-End & Edge-Case Test Coverage (Python 61 → 81, Node/TS 33 → 46)**:
+  - Added unit and edge-case suites for `sse_parsers.py`, `public_http.py`, `config_loader.py`, `qr_encoder.py`, `server/publicHttp.ts`, and plugin frontend `src/utils/audio.ts`.
+  - Added end-to-end Express route tests (`tests/geminiServiceE2e.test.ts`) verifying `/api/health`, `/api/providers/verify`, `/api/gemini/assist`, `/api/gemini/voice-assist`, `/api/gemini/transcribe`, `/api/gemini/transcribe-chunk`, silent-WAV handling, Gemini voice-key enforcement, and OpenRouter vision-first `detectedSubject` live Steam News grounding.
+  - Added end-to-end Python voice/context/config/HTTP edge tests covering `transcribe_and_assist` `v1.0.9` `detectedSubject` multimodal fallback parity, `stop_native_voice_capture` live-hint fallback rules, corrupt settings recovery, malformed `shortcuts.vdf`/metadata degradation with debug logging, and `wifi_key_server.py` HTTP error paths (also fixing malformed JSON `POST /save` returning HTTP `400` instead of `500`).
+- **Template Export Parity Guard**:
+  - Extracted `CHANGELOG.md` from `src/plugin/templates/githubRepo.ts` to standalone `src/plugin/source/CHANGELOG.md` (loaded via `sourceLoader.ts`) and added disk-parity, byte-for-byte content, stray-file/extension, duplicate-path, secret/local-path leak, `includeDist`/`includeRepoFiles` flag-matrix, escaped default-settings injection, release/workflow/glob-prefix alignment, and `sourceLoader` unit checks in `tests/pluginExport.test.ts`.
+  - Updated `sourceLoader.ts`'s Node disk fallback walk to skip `__pycache__` directories and `.DS_Store` files before reading file contents.
+
+---
+
 ## [1.0.8] - 2026-12-15
 
 ### Added

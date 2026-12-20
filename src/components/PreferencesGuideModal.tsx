@@ -2,7 +2,76 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { DialogButton, Focusable, ModalRoot } from "@decky/ui";
 import { SPOILER_OPTION_INFO, STYLE_OPTION_INFO } from "../types";
 
-const GuideCardButton = DialogButton as React.ComponentType<any>;
+interface GuideCardButtonProps {
+  className?: string;
+  autoFocus?: boolean;
+  "data-guide-key"?: string;
+  "data-focused"?: "true" | "false";
+  onFocus?: (e: React.FocusEvent<HTMLElement>) => void;
+  onBlur?: () => void;
+  onMouseEnter?: (e: React.MouseEvent<HTMLElement>) => void;
+  onClick?: () => void;
+  children?: React.ReactNode;
+}
+
+const GuideCardButton = DialogButton as unknown as React.ComponentType<GuideCardButtonProps>;
+
+interface GuideCardProps {
+  itemKey: string;
+  title: string;
+  detail: string;
+  badgeText?: string;
+  badgeActive: boolean;
+  cardActive: boolean;
+  focused: boolean;
+  autoFocus?: boolean;
+  scrollTopZero?: boolean;
+  onFocusKey: (key: string, el: HTMLElement | null, scrollTopZero: boolean) => void;
+  onBlurKey: (key: string) => void;
+  onActivate: () => void;
+}
+
+function GuideCard({
+  itemKey,
+  title,
+  detail,
+  badgeText,
+  badgeActive,
+  cardActive,
+  focused,
+  autoFocus = false,
+  scrollTopZero = false,
+  onFocusKey,
+  onBlurKey,
+  onActivate,
+}: GuideCardProps) {
+  return (
+    <GuideCardButton
+      className={`da-guide-btn${cardActive ? " da-guide-btn-active" : ""}`}
+      data-guide-key={itemKey}
+      data-focused={focused ? "true" : "false"}
+      autoFocus={autoFocus}
+      onFocus={(e: React.FocusEvent<HTMLElement>) => onFocusKey(itemKey, e.currentTarget, scrollTopZero)}
+      onBlur={() => onBlurKey(itemKey)}
+      onMouseEnter={(e: React.MouseEvent<HTMLElement>) => onFocusKey(itemKey, e.currentTarget, scrollTopZero)}
+      onClick={onActivate}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
+        <span style={{ fontWeight: 600, fontSize: 12.5, color: focused ? "#FFFFFF" : "#F8FAFC" }}>
+          {title}
+        </span>
+        {badgeText && (
+          <span style={{ fontSize: 10.5, fontWeight: 600, color: badgeActive ? "#7DD3FC" : "#94A3B8" }}>
+            {badgeText}
+          </span>
+        )}
+      </div>
+      <div style={{ fontSize: 11, fontWeight: 400, color: focused ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
+        {detail}
+      </div>
+    </GuideCardButton>
+  );
+}
 
 export interface PreferencesGuideModalProps {
   closeModal?: () => void;
@@ -85,6 +154,18 @@ export function PreferencesGuideModal({
     return () => obs.disconnect();
   }, [centerCardInView]);
 
+  const handleFocusKey = useCallback(
+    (key: string, el: HTMLElement | null, scrollTopZero: boolean) => {
+      setFocusedKey(key);
+      centerCardInView(el, key, scrollTopZero);
+    },
+    [centerCardInView]
+  );
+
+  const handleBlurKey = useCallback((key: string) => {
+    setFocusedKey((cur) => (cur === key ? "" : cur));
+  }, []);
+
   return (
     <ModalRoot onCancel={closeModal} onEscKeypress={closeModal}>
       <style>{`
@@ -102,10 +183,12 @@ export function PreferencesGuideModal({
           box-shadow: none !important;
           transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
         }
+
         .da-guide-btn.da-guide-btn-active {
           background: rgba(56, 189, 248, 0.12) !important;
           border-color: rgba(56, 189, 248, 0.45) !important;
         }
+
         .da-guide-btn:focus,
         .da-guide-btn.gpfocus,
         .da-guide-btn.gpfocuswithin,
@@ -115,12 +198,14 @@ export function PreferencesGuideModal({
           box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.30), 0 6px 14px rgba(2, 132, 199, 0.25) !important;
           outline: none !important;
         }
+
         .da-guide-done {
           min-width: 112px;
           border-radius: 6px !important;
           border: 1px solid rgba(148, 163, 184, 0.28) !important;
           transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
         }
+
         .da-guide-done:focus,
         .da-guide-done.gpfocus,
         .da-guide-done.gpfocuswithin,
@@ -131,10 +216,12 @@ export function PreferencesGuideModal({
           outline: none !important;
         }
       `}</style>
+
       <div ref={modalInnerRef} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ fontSize: 16, fontWeight: 700, color: "#F8FAFC" }}>
           Style, Spoiler, Vision &amp; Web Guide
         </div>
+
         <div
           ref={scrollBoxRef}
           style={{
@@ -150,45 +237,31 @@ export function PreferencesGuideModal({
             <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "#7DD3FC", marginBottom: 2 }}>
               Assistant Style
             </div>
+
             {STYLE_OPTION_INFO.map((opt, idx) => {
               const active = selectedStyle === opt.value;
               const itemKey = `style-${idx}`;
-              const focused = focusedKey === itemKey;
-              const btnClass = `da-guide-btn${active ? " da-guide-btn-active" : ""}`;
+
               return (
-                <GuideCardButton
+                <GuideCard
                   key={opt.value}
-                  className={btnClass}
-                  data-guide-key={itemKey}
-                  data-focused={focused ? "true" : "false"}
+                  itemKey={itemKey}
+                  title={opt.label}
+                  detail={opt.detail}
+                  badgeText={active ? "Active" : undefined}
+                  badgeActive={active}
+                  cardActive={active}
+                  focused={focusedKey === itemKey}
                   autoFocus={idx === 0}
-                  onFocus={(e: any) => {
-                    setFocusedKey(itemKey);
-                    centerCardInView(e.currentTarget as HTMLElement, itemKey, idx === 0);
-                  }}
-                  onBlur={() => setFocusedKey((cur) => (cur === itemKey ? "" : cur))}
-                  onMouseEnter={(e: any) => {
-                    setFocusedKey(itemKey);
-                    centerCardInView(e.currentTarget as HTMLElement, itemKey, idx === 0);
-                  }}
-                  onClick={() => {
+                  scrollTopZero={idx === 0}
+                  onFocusKey={handleFocusKey}
+                  onBlurKey={handleBlurKey}
+                  onActivate={() => {
                     setFocusedKey(itemKey);
                     setSelectedStyle(opt.value);
                     onSelectStyle(opt.value);
                   }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
-                    <span style={{ fontWeight: 600, fontSize: 12.5, color: focused ? "#FFFFFF" : "#F8FAFC" }}>
-                      {opt.label}
-                    </span>
-                    {active && (
-                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "#7DD3FC" }}>Active</span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 11, fontWeight: 400, color: focused ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
-                    {opt.detail}
-                  </div>
-                </GuideCardButton>
+                />
               );
             })}
 
@@ -198,115 +271,68 @@ export function PreferencesGuideModal({
             {SPOILER_OPTION_INFO.map((opt, idx) => {
               const active = selectedSpoiler === opt.value;
               const itemKey = `spoiler-${idx}`;
-              const focused = focusedKey === itemKey;
-              const btnClass = `da-guide-btn${active ? " da-guide-btn-active" : ""}`;
               return (
-                <GuideCardButton
+                <GuideCard
                   key={opt.value}
-                  className={btnClass}
-                  data-guide-key={itemKey}
-                  data-focused={focused ? "true" : "false"}
-                  onFocus={(e: any) => {
-                    setFocusedKey(itemKey);
-                    centerCardInView(e.currentTarget as HTMLElement, itemKey);
-                  }}
-                  onBlur={() => setFocusedKey((cur) => (cur === itemKey ? "" : cur))}
-                  onMouseEnter={(e: any) => {
-                    setFocusedKey(itemKey);
-                    centerCardInView(e.currentTarget as HTMLElement, itemKey);
-                  }}
-                  onClick={() => {
+                  itemKey={itemKey}
+                  title={opt.label}
+                  detail={opt.detail}
+                  badgeText={active ? "Active" : undefined}
+                  badgeActive={active}
+                  cardActive={active}
+                  focused={focusedKey === itemKey}
+                  onFocusKey={handleFocusKey}
+                  onBlurKey={handleBlurKey}
+                  onActivate={() => {
                     setFocusedKey(itemKey);
                     setSelectedSpoiler(opt.value);
                     onSelectSpoiler(opt.value);
                   }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
-                    <span style={{ fontWeight: 600, fontSize: 12.5, color: focused ? "#FFFFFF" : "#F8FAFC" }}>
-                      {opt.label}
-                    </span>
-                    {active && (
-                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "#7DD3FC" }}>Active</span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 11, fontWeight: 400, color: focused ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
-                    {opt.detail}
-                  </div>
-                </GuideCardButton>
+                />
               );
             })}
 
             <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "#7DD3FC", marginTop: 6, marginBottom: 2 }}>
               Smart Screen Vision
             </div>
-            <GuideCardButton
-              className={`da-guide-btn${visionEnabled ? " da-guide-btn-active" : ""}`}
-              data-guide-key="vision-0"
-              data-focused={focusedKey === "vision-0" ? "true" : "false"}
-              onFocus={(e: any) => {
-                setFocusedKey("vision-0");
-                centerCardInView(e.currentTarget as HTMLElement, "vision-0");
-              }}
-              onBlur={() => setFocusedKey((cur) => (cur === "vision-0" ? "" : cur))}
-              onMouseEnter={(e: any) => {
-                setFocusedKey("vision-0");
-                centerCardInView(e.currentTarget as HTMLElement, "vision-0");
-              }}
-              onClick={() => {
+            <GuideCard
+              itemKey="vision-0"
+              title="Auto-Peek Only When Visual Context Is Needed"
+              detail="To prevent the Quick Access Menu from covering the game or blurring Steam Library, Deck Assist listens to your question first. Only if visual context is needed, it briefly tucks the menu away to capture a clean frame and reopens right here."
+              badgeText={visionEnabled ? "On" : "Off"}
+              badgeActive={visionEnabled}
+              cardActive={visionEnabled}
+              focused={focusedKey === "vision-0"}
+              onFocusKey={handleFocusKey}
+              onBlurKey={handleBlurKey}
+              onActivate={() => {
                 setFocusedKey("vision-0");
                 const next = !visionEnabled;
                 setVisionEnabled(next);
                 onToggleVision(next);
               }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
-                <span style={{ fontWeight: 600, fontSize: 12.5, color: focusedKey === "vision-0" ? "#FFFFFF" : "#F8FAFC" }}>
-                  Auto-Peek Only When Visual Context Is Needed
-                </span>
-                <span style={{ fontSize: 10.5, fontWeight: 600, color: visionEnabled ? "#7DD3FC" : "#94A3B8" }}>
-                  {visionEnabled ? "On" : "Off"}
-                </span>
-              </div>
-              <div style={{ fontSize: 11, fontWeight: 400, color: focusedKey === "vision-0" ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
-                To prevent the Quick Access Menu from covering the game or blurring Steam Library, Deck Assist listens to your question first. Only if visual context is needed, it briefly tucks the menu away to capture a clean frame and reopens right here.
-              </div>
-            </GuideCardButton>
+            />
 
             <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "#7DD3FC", marginTop: 6, marginBottom: 2 }}>
               Smart Web Search
             </div>
-            <GuideCardButton
-              className={`da-guide-btn${searchEnabled ? " da-guide-btn-active" : ""}`}
-              data-guide-key="search-0"
-              data-focused={focusedKey === "search-0" ? "true" : "false"}
-              onFocus={(e: any) => {
-                setFocusedKey("search-0");
-                centerCardInView(e.currentTarget as HTMLElement, "search-0");
-              }}
-              onBlur={() => setFocusedKey((cur) => (cur === "search-0" ? "" : cur))}
-              onMouseEnter={(e: any) => {
-                setFocusedKey("search-0");
-                centerCardInView(e.currentTarget as HTMLElement, "search-0");
-              }}
-              onClick={() => {
+            <GuideCard
+              itemKey="search-0"
+              title="Auto-Lookup Only When Live Web Info Is Needed"
+              detail="To keep normal gameplay questions fast, Deck Assist answers directly by default. Only when your question needs recent patches, prices, ProtonDB compatibility, or live/real-world facts does it pull fresh context from 100% free public Steam, ProtonDB, Wikipedia, and tech APIs."
+              badgeText={searchEnabled ? "On" : "Off"}
+              badgeActive={searchEnabled}
+              cardActive={searchEnabled}
+              focused={focusedKey === "search-0"}
+              onFocusKey={handleFocusKey}
+              onBlurKey={handleBlurKey}
+              onActivate={() => {
                 setFocusedKey("search-0");
                 const next = !searchEnabled;
                 setSearchEnabled(next);
                 onToggleSearch(next);
               }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
-                <span style={{ fontWeight: 600, fontSize: 12.5, color: focusedKey === "search-0" ? "#FFFFFF" : "#F8FAFC" }}>
-                  Auto-Lookup Only When Live Web Info Is Needed
-                </span>
-                <span style={{ fontSize: 10.5, fontWeight: 600, color: searchEnabled ? "#7DD3FC" : "#94A3B8" }}>
-                  {searchEnabled ? "On" : "Off"}
-                </span>
-              </div>
-              <div style={{ fontSize: 11, fontWeight: 400, color: focusedKey === "search-0" ? "#E2E8F0" : "#CBD5E1", whiteSpace: "normal" }}>
-                To keep normal gameplay questions fast, Deck Assist answers directly by default. Only when your question needs recent patches, prices, ProtonDB compatibility, or live/real-world facts does it pull fresh context from 100% free public Steam, ProtonDB, Wikipedia, and tech APIs.
-              </div>
-            </GuideCardButton>
+            />
           </Focusable>
         </div>
 

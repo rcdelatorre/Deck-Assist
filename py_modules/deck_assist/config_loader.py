@@ -47,6 +47,7 @@ _FALLBACK_CONFIG: Dict[str, Any] = {
                 "contextScope": 'Set to "game" if the question is about the active game, or "general" if about SteamOS/hardware, a different game, or general topic.',
                 "needsScreen": "Set true ONLY when no screen image is attached yet AND seeing the current screen is required to answer accurately; otherwise false.",
                 "needsWebSearch": "Set true ONLY if answering accurately strictly requires live or post-cutoff web info (recent patches, current events, server status, release dates, latest facts); otherwise false.",
+                "detectedSubject": 'Exact game or app title visible in the attached screen image when the player asks about it without naming it (e.g. "Stardew Valley", "Attack on Titan 3"); otherwise empty string "".',
             },
         },
         "voiceTip": {
@@ -60,6 +61,7 @@ _FALLBACK_CONFIG: Dict[str, Any] = {
                 "contextScope": 'Set to "game" if the question is about the active game, or "general" if about SteamOS/hardware, a different game, or general topic.',
                 "needsScreen": "Set true ONLY when no screen image is attached yet AND seeing the current screen is required to answer accurately; otherwise false.",
                 "needsWebSearch": "Set true ONLY if answering accurately strictly requires live or post-cutoff web info (recent patches, current events, server status, release dates, latest facts); otherwise false.",
+                "detectedSubject": 'Exact game or app title visible in the attached screen image when the player asks about it without naming it (e.g. "Stardew Valley", "Attack on Titan 3"); otherwise empty string "".',
             },
         },
     },

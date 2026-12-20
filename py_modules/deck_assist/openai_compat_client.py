@@ -118,7 +118,7 @@ class OpenAICompatClient:
         if host not in ALLOWED_PROVIDER_HOSTS or not verify_path.startswith("/"):
             return {"ok": False, "error": f"Unsupported provider host configuration for {label}."}
 
-        headers: Dict[str, str] = {"User-Agent": "DeckAssist/1.0.8"}
+        headers: Dict[str, str] = {"User-Agent": "DeckAssist/1.0.9"}
         extra_headers = spec.get("extraHeaders")
         if isinstance(extra_headers, dict):
             for k, v in extra_headers.items():

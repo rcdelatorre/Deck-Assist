@@ -69,6 +69,7 @@ export function PreferencesSection({
           }}
         >
           <span>Voice &amp; Preferences</span>
+
           <div data-assist-focus="prefs-info" style={{ display: "inline-flex" }}>
             <DialogButton
               onClick={() => {

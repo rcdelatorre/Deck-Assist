@@ -17,7 +17,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "voice_activation_mode": "push_to_talk",
     "screen_vision_enabled": True,
     "search_grounding_enabled": True,
-    "active_answer_provider": "gemini",
+    "active_answer_provider": "openrouter",
     "last_focused_id": "",
     "account_profile": {
         "gamer_tag": "DeckPlayer",

@@ -229,6 +229,7 @@ class WifiKeyReceiver:
                         "<html><body style='font-family:sans-serif;background:#0b0f17;color:#f1f5f9;padding:24px'><h2>Invalid PIN</h2><p>Scan the QR code or open the exact URL shown inside Deck Assist on your Steam Deck.</p></body></html>",
                     )
                     return
+
                 safe_pin = html.escape(self._pin, quote=True)
                 spec = get_provider_spec(self._provider)
                 label = html.escape(str(spec.get("label") or "Google Gemini"))
@@ -241,6 +242,7 @@ class WifiKeyReceiver:
                 alt_docs_url = html.escape(str(spec.get("altDocsUrl") or ""), quote=True)
                 alt_docs_label = html.escape(str(spec.get("altDocsLabel") or ""))
                 prefix = html.escape(str(spec.get("keyPrefix") or ""))
+
                 if self._provider == "gemini":
                     step_one = (
                         f"Use an existing key from any project via <a href='{alt_docs_url}' target='_blank' rel='noopener'>{alt_docs_label}</a> "
@@ -261,6 +263,7 @@ class WifiKeyReceiver:
                         if prefix
                         else f"Copy your {short_label} API key and paste it below."
                     )
+
                 page = f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Deck Assist — {label} Key Setup</title>
 <style>body{{font-family:system-ui,sans-serif;background:#0b0f17;color:#e2e8f0;margin:0;padding:20px}}.card{{max-width:460px;margin:20px auto;background:#131924;border:1px solid #334155;border-radius:14px;padding:20px}}h1{{font-size:18px;margin:0 0 6px;color:#fff}}.meta{{font-size:12px;color:#7dd3fc;margin:0 0 12px}}p,li{{font-size:13px;color:#94a3b8;line-height:1.5}}a{{color:#38bdf8}}input{{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #475569;background:#090d16;color:#fff;font-family:monospace;font-size:14px;margin:10px 0}}button{{width:100%;padding:12px;border-radius:8px;border:0;background:#38bdf8;color:#090d16;font-weight:700;font-size:14px;cursor:pointer}}.msg{{margin-top:12px;font-size:13px;padding:10px;border-radius:8px;display:none}}</style></head>
 <body><div class='card'><h1>Send {label} API Key to Steam Deck</h1>
@@ -293,6 +296,7 @@ document.getElementById('f').addEventListener('submit', async (e) => {{
   }}
 }});
 </script></body></html>"""
+
                 await self._send_response(writer, 200, "OK", "text/html", page)
                 return
 
@@ -312,7 +316,17 @@ document.getElementById('f').addEventListener('submit', async (e) => {{
                 pin_val = q_pin
                 key_val = ""
                 if "application/json" in ctype:
-                    payload = json.loads(body_str)
+                    try:
+                        payload = json.loads(body_str)
+                    except (json.JSONDecodeError, ValueError, TypeError):
+                        await self._send_response(
+                            writer,
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            json.dumps({"ok": False, "error": "Invalid JSON payload."}),
+                        )
+                        return
                     if isinstance(payload, dict):
                         pin_val = str(payload.get("pin") or pin_val).strip()
                         key_val = str(payload.get("api_key") or "").strip()

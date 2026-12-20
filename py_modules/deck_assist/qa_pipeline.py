@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import secrets
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .audio_dsp import (
@@ -13,6 +14,13 @@ from .audio_dsp import (
     pcm16_to_wav,
 )
 from .config_loader import GEMINI_CONFIG, get_provider_spec, normalize_provider_id
+from .entity_extraction import (
+    build_subject_grounded_question,
+    has_explicit_query_subject,
+    normalize_for_match,
+    sanitize_detected_subject,
+    should_defer_search_for_vision,
+)
 from .gemini_client import (
     GeminiClient,
     TIP_RESPONSE_SCHEMA,
@@ -28,6 +36,7 @@ from .gemini_client import (
     normalize_tip,
 )
 from .prompting import build_fallback_note, format_provider_error
+from .screen_vision import should_capture_vision
 from .search_grounding import (
     extract_json_object,
     gather_free_live_context,
@@ -265,6 +274,7 @@ async def _call_model_turn_with_fallback(
     on_status: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     primary_label = str(get_provider_spec(answer_provider).get("shortLabel") or answer_provider)
+
     try:
         raw, meta = await _call_model_turn(
             gemini,
@@ -287,9 +297,11 @@ async def _call_model_turn_with_fallback(
         fallback_pid = _resolve_fallback_provider(answer_provider, gemini, openai_compat, primary_msg)
         if not fallback_pid:
             raise
+
         fallback_label = str(get_provider_spec(fallback_pid).get("shortLabel") or fallback_pid)
         if on_status is not None:
             on_status(f"{primary_label} unavailable — falling back to {fallback_label}...")
+
         try:
             raw_fb, meta_fb = await _call_model_turn(
                 gemini,
@@ -318,63 +330,89 @@ async def _fetch_live_context_for_turn(
     question_text: str,
     escalate_game_news: bool = False,
     on_status: Optional[Callable[[str], None]] = None,
+    detected_subject: str = "",
 ) -> Dict[str, Any]:
-    if on_status is not None:
-        on_status("Checking Steam, ProtonDB & public web APIs...")
+    clean_subject = sanitize_detected_subject(detected_subject)
+    effective_title = clean_subject or str(ctx["title"])
+    effective_is_game = True if clean_subject else bool(ctx["is_game"])
+    effective_question = (
+        build_subject_grounded_question(question_text, clean_subject)
+        if clean_subject
+        else question_text
+    )
     active_app_id = int(ctx.get("appid") or ctx.get("appId") or 0)
+    if clean_subject and normalize_for_match(clean_subject) != normalize_for_match(str(ctx.get("title") or "")):
+        active_app_id = 0
+    if on_status is not None:
+        if clean_subject:
+            on_status(f'Checking live info for "{clean_subject}"...')
+        else:
+            on_status("Checking Steam, ProtonDB & public web APIs...")
     kwargs = {"prefer_game_news": True} if escalate_game_news else {}
     return await asyncio.to_thread(
         gather_free_live_context,
-        question_text,
-        ctx["title"],
+        effective_question,
+        effective_title,
         active_app_id,
-        bool(ctx["is_game"]),
+        effective_is_game,
         **kwargs,
     )
 
 
+@dataclass(frozen=True)
+class _TextPassContext:
+    """Shared per-turn parameters forwarded across text Q&A passes and search escalations."""
+
+    gemini: GeminiClient
+    settings_data: Dict[str, Any]
+    history: ConversationHistory
+    ctx: Dict[str, Any]
+    question_text: str
+    scene_context: str = ""
+    shot_b64: str = ""
+    shot_mime: str = ""
+    vision_enabled: bool = True
+    schema: Optional[Dict[str, Any]] = None
+    total_budget_sec: Optional[float] = None
+    question_prefix: str = "Spoken player question"
+    openai_compat: Optional[Any] = None
+    answer_provider: Optional[str] = None
+    on_status: Optional[Callable[[str], None]] = None
+
+
 async def _run_text_pass(
-    gemini: GeminiClient,
-    settings_data: Dict[str, Any],
-    history: ConversationHistory,
-    ctx: Dict[str, Any],
-    question_text: str,
-    scene_context: str = "",
-    shot_b64: str = "",
-    shot_mime: str = "",
-    vision_enabled: bool = True,
+    pass_ctx: _TextPassContext,
+    *,
     can_retry_screen: bool = False,
-    schema: Optional[Dict[str, Any]] = None,
-    total_budget_sec: Optional[float] = None,
-    question_prefix: str = "Spoken player question",
     allow_retry_flag: bool = False,
     live_ctx: Optional[Dict[str, Any]] = None,
     search_unavailable: bool = False,
     search_note: str = "",
-    openai_compat: Optional[Any] = None,
-    answer_provider: Optional[str] = None,
-    on_status: Optional[Callable[[str], None]] = None,
+    visual_subject: str = "",
 ) -> Dict[str, Any]:
-    resolved_title = ctx["title"]
-    is_game = bool(ctx["is_game"])
-    profile = settings_data.get("account_profile", {})
+    resolved_title = pass_ctx.ctx["title"]
+    is_game = bool(pass_ctx.ctx["is_game"])
+    clean_subject = sanitize_detected_subject(visual_subject)
+    profile = pass_ctx.settings_data.get("account_profile", {})
     normalize_profile_fields(profile)
     spoiler = profile.get("spoiler_policy", "balanced")
     style = profile.get("assistant_style", "concise")
 
-    has_vision = bool(shot_b64 and vision_enabled)
+    has_vision = bool(pass_ctx.shot_b64 and pass_ctx.vision_enabled)
     image_part = (
-        {"inlineData": {"mimeType": shot_mime or "image/jpeg", "data": shot_b64}}
+        {"inlineData": {"mimeType": pass_ctx.shot_mime or "image/jpeg", "data": pass_ctx.shot_b64}}
         if has_vision
         else None
     )
 
-    history_block = history.format_block()
+    history_block = pass_ctx.history.format_block()
+    subject_line = f'Visually identified subject on screen: "{clean_subject}"' if clean_subject else ""
     text_prompt = "\n\n".join(
         part
         for part in (
             history_block,
-            f'{question_prefix}: "{question_text}"',
+            f'{pass_ctx.question_prefix}: "{pass_ctx.question_text}"',
+            subject_line,
             f"Answer directly (Spoiler Policy: {spoiler}, Style: {style}).",
         )
         if part
@@ -386,39 +424,48 @@ async def _run_text_pass(
     prompt_text = f"{text_prompt}\n\n{context_block}" if context_block else text_prompt
     parts = [image_part, {"text": prompt_text}] if image_part else [{"text": prompt_text}]
 
-    sys_instr = build_system_instruction(
-        settings_data,
+    lacks_explicit_subject = not has_explicit_query_subject(
+        pass_ctx.question_text,
         resolved_title,
-        scene_context,
         is_game=is_game,
-        game_ctx=ctx,
+    )
+    sys_instr = build_system_instruction(
+        pass_ctx.settings_data,
+        resolved_title,
+        pass_ctx.scene_context,
+        is_game=is_game,
+        game_ctx=pass_ctx.ctx,
         has_vision=has_vision,
-        allow_screen_retry=can_retry_screen and not has_live,
+        allow_screen_retry=can_retry_screen and (not has_live or lacks_explicit_subject),
         allow_search_retry=allow_retry_flag,
         has_live_context=has_live,
         search_unavailable=search_unavailable and not has_live,
     )
-    if allow_retry_flag and (schema is None or schema is TIP_RESPONSE_SCHEMA):
+    if allow_retry_flag and (pass_ctx.schema is None or pass_ctx.schema is TIP_RESPONSE_SCHEMA):
         active_schema = TIP_RESPONSE_WITH_SEARCH_SCHEMA
     else:
-        active_schema = schema or TIP_RESPONSE_SCHEMA
+        active_schema = pass_ctx.schema or TIP_RESPONSE_SCHEMA
 
-    resolved_provider = _resolve_answer_provider(settings_data, openai_compat, answer_provider)
-    if on_status is not None:
+    resolved_provider = _resolve_answer_provider(
+        pass_ctx.settings_data,
+        pass_ctx.openai_compat,
+        pass_ctx.answer_provider,
+    )
+    if pass_ctx.on_status is not None:
         provider_label = str(get_provider_spec(resolved_provider).get("shortLabel") or resolved_provider)
-        on_status(f"Fetching {provider_label} response...")
+        pass_ctx.on_status(f"Fetching {provider_label} response...")
 
     raw_out, turn_meta = await _call_model_turn_with_fallback(
-        gemini,
+        pass_ctx.gemini,
         parts,
         sys_instr,
         True,
         active_schema,
-        total_budget_sec,
-        openai_compat=openai_compat,
+        pass_ctx.total_budget_sec,
+        openai_compat=pass_ctx.openai_compat,
         answer_provider=resolved_provider,
         include_search_field=bool(allow_retry_flag),
-        on_status=on_status,
+        on_status=pass_ctx.on_status,
     )
     return normalize_tip(
         raw_out,
@@ -429,7 +476,9 @@ async def _run_text_pass(
         search_sources=sources,
         search_note="" if has_live else search_note,
         provider_id=str(turn_meta.get("provider") or resolved_provider),
-        provider_label=str(turn_meta.get("provider_label") or get_provider_spec(resolved_provider).get("shortLabel") or "Gemini"),
+        provider_label=str(
+            turn_meta.get("provider_label") or get_provider_spec(resolved_provider).get("shortLabel") or "Gemini"
+        ),
         fallback_note=str(turn_meta.get("fallback_note") or ""),
     )
 
@@ -455,56 +504,60 @@ async def escalate_search_from_existing_tip(
     answer_provider: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Escalate an already-generated tip through free live APIs, disclosing cleanly if lookup fails."""
-    live_ctx = await _fetch_live_context_for_turn(
-        ctx,
-        question_text,
-        escalate_game_news=prefer_game_news,
+    pass_ctx = _TextPassContext(
+        gemini=gemini,
+        settings_data=settings_data,
+        history=history,
+        ctx=ctx,
+        question_text=question_text,
+        scene_context=scene_context,
+        shot_b64=shot_b64,
+        shot_mime=shot_mime,
+        vision_enabled=vision_enabled,
+        schema=schema,
+        total_budget_sec=total_budget_sec,
+        question_prefix=question_prefix,
+        openai_compat=openai_compat,
+        answer_provider=answer_provider,
         on_status=on_status,
+    )
+    return await _escalate_search_with_ctx(
+        pass_ctx,
+        existing_tip,
+        prefer_game_news=prefer_game_news,
+        record_history=record_history,
+    )
+
+
+async def _escalate_search_with_ctx(
+    pass_ctx: _TextPassContext,
+    existing_tip: Dict[str, Any],
+    *,
+    prefer_game_news: bool = False,
+    record_history: bool = True,
+) -> Dict[str, Any]:
+    detected_subject = sanitize_detected_subject(existing_tip.get("detectedSubject", ""))
+    effective_prefer_news = bool(prefer_game_news or detected_subject)
+    live_ctx = await _fetch_live_context_for_turn(
+        pass_ctx.ctx,
+        pass_ctx.question_text,
+        escalate_game_news=effective_prefer_news,
+        on_status=pass_ctx.on_status,
+        detected_subject=detected_subject,
     )
     has_live = bool(str(live_ctx.get("contextBlock") or "").strip())
     if has_live:
         tip_out = await _run_text_pass(
-            gemini=gemini,
-            settings_data=settings_data,
-            history=history,
-            ctx=ctx,
-            question_text=question_text,
-            scene_context=scene_context,
-            shot_b64=shot_b64,
-            shot_mime=shot_mime,
-            vision_enabled=vision_enabled,
-            can_retry_screen=False,
-            schema=schema,
-            total_budget_sec=total_budget_sec,
-            question_prefix=question_prefix,
-            allow_retry_flag=False,
+            pass_ctx,
             live_ctx=live_ctx,
-            openai_compat=openai_compat,
-            answer_provider=answer_provider,
-            on_status=on_status,
+            visual_subject=detected_subject,
         )
     elif is_search_stub_tip(str(existing_tip.get("tip") or "")):
         tip_out = await _run_text_pass(
-            gemini=gemini,
-            settings_data=settings_data,
-            history=history,
-            ctx=ctx,
-            question_text=question_text,
-            scene_context=scene_context,
-            shot_b64=shot_b64,
-            shot_mime=shot_mime,
-            vision_enabled=vision_enabled,
-            can_retry_screen=False,
-            schema=schema,
-            total_budget_sec=total_budget_sec,
-            question_prefix=question_prefix,
-            allow_retry_flag=False,
-            live_ctx=None,
+            pass_ctx,
             search_unavailable=True,
             search_note=UNVERIFIED_SEARCH_NOTE,
-            openai_compat=openai_compat,
-            answer_provider=answer_provider,
-            on_status=on_status,
+            visual_subject=detected_subject,
         )
     else:
         tip_out = dict(existing_tip)
@@ -512,8 +565,16 @@ async def escalate_search_from_existing_tip(
         if not tip_out.get("searchNote"):
             tip_out["searchNote"] = UNVERIFIED_SEARCH_NOTE
 
+    if detected_subject and not tip_out.get("detectedSubject"):
+        tip_out["detectedSubject"] = detected_subject
+
     if record_history:
-        history.record(ctx["title"], question_text, tip_out["tip"], tip_out["contextScope"])
+        pass_ctx.history.record(
+            pass_ctx.ctx["title"],
+            pass_ctx.question_text,
+            tip_out["tip"],
+            tip_out["contextScope"],
+        )
     return tip_out
 
 
@@ -543,12 +604,46 @@ async def run_text_qa_turn(
     is_game = bool(ctx["is_game"])
     has_vision = bool(shot_b64 and vision_enabled)
     can_retry_screen = bool(vision_enabled and allow_screen_retry and not has_vision)
+
     search_enabled = bool(settings_data.get("search_grounding_enabled", True))
-    stage_a_search = bool(
+    stage_a_would_search = bool(
         search_enabled
         and (force_search or should_use_web_search(question_text, is_game=is_game, search_enabled=True))
     )
+
+    # Defer Stage-A live search when the question lacks an explicit named subject and
+    # either a screenshot is attached OR a screen peek is about to be requested.
+    defer_for_vision = bool(
+        stage_a_would_search
+        and (
+            should_defer_search_for_vision(question_text, has_vision, is_game=is_game, active_title=resolved_title)
+            or (
+                can_retry_screen
+                and should_capture_vision(question_text, is_game=is_game)
+                and not has_explicit_query_subject(question_text, resolved_title, is_game=is_game)
+            )
+        )
+    )
+    stage_a_search = bool(stage_a_would_search and not defer_for_vision)
     can_retry_search = bool(search_enabled and allow_search_retry and not stage_a_search)
+
+    pass_ctx = _TextPassContext(
+        gemini=gemini,
+        settings_data=settings_data,
+        history=history,
+        ctx=ctx,
+        question_text=question_text,
+        scene_context=scene_context,
+        shot_b64=shot_b64,
+        shot_mime=shot_mime,
+        vision_enabled=vision_enabled,
+        schema=schema,
+        total_budget_sec=total_budget_sec,
+        question_prefix=question_prefix,
+        openai_compat=openai_compat,
+        answer_provider=answer_provider,
+        on_status=on_status,
+    )
 
     if stage_a_search:
         live_ctx = await _fetch_live_context_for_turn(
@@ -559,70 +654,40 @@ async def run_text_qa_turn(
         )
         has_live = bool(str(live_ctx.get("contextBlock") or "").strip())
         tip_data = await _run_text_pass(
-            gemini=gemini,
-            settings_data=settings_data,
-            history=history,
-            ctx=ctx,
-            question_text=question_text,
-            scene_context=scene_context,
-            shot_b64=shot_b64,
-            shot_mime=shot_mime,
-            vision_enabled=vision_enabled,
+            pass_ctx,
             can_retry_screen=can_retry_screen,
-            schema=schema,
-            total_budget_sec=total_budget_sec,
-            question_prefix=question_prefix,
-            allow_retry_flag=False,
             live_ctx=live_ctx,
             search_unavailable=not has_live,
             search_note="" if has_live else UNVERIFIED_SEARCH_NOTE,
-            openai_compat=openai_compat,
-            answer_provider=answer_provider,
-            on_status=on_status,
         )
     else:
         tip_data = await _run_text_pass(
-            gemini=gemini,
-            settings_data=settings_data,
-            history=history,
-            ctx=ctx,
-            question_text=question_text,
-            scene_context=scene_context,
-            shot_b64=shot_b64,
-            shot_mime=shot_mime,
-            vision_enabled=vision_enabled,
+            pass_ctx,
             can_retry_screen=can_retry_screen,
-            schema=schema,
-            total_budget_sec=total_budget_sec,
-            question_prefix=question_prefix,
             allow_retry_flag=can_retry_search,
-            openai_compat=openai_compat,
-            answer_provider=answer_provider,
-            on_status=on_status,
         )
         if can_retry_screen and tip_data.get("needsScreen"):
             return (tip_data, True)
-        if can_retry_search and tip_data.get("needsWebSearch"):
-            tip_data = await escalate_search_from_existing_tip(
-                gemini=gemini,
-                settings_data=settings_data,
-                history=history,
-                ctx=ctx,
-                question_text=question_text,
-                existing_tip=tip_data,
-                scene_context=scene_context,
-                shot_b64=shot_b64,
-                shot_mime=shot_mime,
-                vision_enabled=vision_enabled,
-                schema=schema,
-                total_budget_sec=total_budget_sec,
-                question_prefix=question_prefix,
-                prefer_game_news=is_game,
-                on_status=on_status,
-                record_history=False,
-                openai_compat=openai_compat,
-                answer_provider=answer_provider,
+        detected_subject = sanitize_detected_subject(tip_data.get("detectedSubject", ""))
+        should_escalate = can_retry_search and (
+            bool(tip_data.get("needsWebSearch"))
+            or (
+                defer_for_vision
+                and has_vision
+                and (bool(detected_subject) or is_game)
             )
+        )
+        if should_escalate:
+            tip_data = await _escalate_search_with_ctx(
+                pass_ctx,
+                tip_data,
+                prefer_game_news=is_game or bool(detected_subject),
+                record_history=False,
+            )
+        elif defer_for_vision and has_vision and not detected_subject and not is_game:
+            if not tip_data.get("searchNote"):
+                tip_data = dict(tip_data)
+                tip_data["searchNote"] = UNVERIFIED_SEARCH_NOTE
 
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, True)

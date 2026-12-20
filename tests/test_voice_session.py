@@ -401,5 +401,279 @@ class VoiceFallbackParityTests(unittest.TestCase):
         self.assertIn("Fallback to Gemini also failed", res4["error"])
 
 
+class VoiceEndToEndEdgeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.store = SettingsStore(os.path.join(self.tmpdir.name, "settings.json"))
+        self.store.apply_update({"gemini_api_key": "AIzaSyFakeKeyForTests123"})
+        self.history = ConversationHistory()
+        self.steam = SteamContextResolver()
+        self.live_ws = LiveWsPool(self.store.get_api_key, lambda: self.store.get_mic_sensitivity())
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _make_loud_wav_b64(self) -> str:
+        import struct
+
+        samples = [12000 if (i % 20) < 10 else -12000 for i in range(3200)]
+        pcm = struct.pack(f"<{len(samples)}h", *samples)
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + len(pcm),
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            1,
+            16000,
+            32000,
+            2,
+            16,
+            b"data",
+            len(pcm),
+        )
+        return base64.b64encode(header + pcm).decode("ascii")
+
+    def _make_silent_wav_b64(self) -> str:
+        import struct
+
+        pcm = b"\x00" * 6400
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + len(pcm),
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            1,
+            16000,
+            32000,
+            2,
+            16,
+            b"data",
+            len(pcm),
+        )
+        return base64.b64encode(header + pcm).decode("ascii")
+
+    def test_transcribe_and_assist_v109_detected_subject_multimodal_parity(self):
+        class SequentialGemini:
+            def __init__(self):
+                self.calls = []
+                self.responses = [
+                    # Pass 1: multimodal fallback detects Stardew Valley, omits needsWebSearch
+                    json.dumps({
+                        "transcript": "What is the latest patch for this game?",
+                        "title": "Outdated Patch",
+                        "tip": "Stardew Valley 1.5 is out.",
+                        "actionCue": "Update",
+                        "category": "Answer",
+                        "contextScope": "game",
+                        "needsScreen": False,
+                        "needsWebSearch": False,
+                        "detectedSubject": "Stardew Valley",
+                    }),
+                    # Pass 2: escalated search grounds against Stardew Valley Steam News
+                    json.dumps({
+                        "title": "Stardew Valley 1.6.15",
+                        "tip": "Stardew Valley 1.6.15 is the latest Steam patch.",
+                        "actionCue": "Update via Steam",
+                        "category": "Answer",
+                        "contextScope": "game",
+                        "needsScreen": False,
+                    }),
+                ]
+
+            def call_model_with_meta_sync(self, parts, sys_instr, json_mode, models, schema, total_budget_sec):
+                text_parts = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p]
+                self.calls.append("\n".join(text_parts))
+                return (self.responses.pop(0), {})
+
+        gemini = SequentialGemini()
+        ctrl = VoiceSessionController(
+            settings=self.store,
+            gemini=gemini,
+            live_ws=self.live_ws,
+            steam=self.steam,
+            history=self.history,
+        )
+        ctrl._voice_screen_b64 = base64.b64encode(b"\xff\xd8\xff\xe0fakejpeg").decode("ascii")
+        ctrl._voice_screen_mime = "image/jpeg"
+        import time as _t
+
+        ctrl._voice_screen_ts = _t.monotonic()
+
+        async def run():
+            fake_ctx = {
+                "contextBlock": "VERIFIED STEAM NEWS: Stardew Valley 1.6.15 released.",
+                "sources": ["Steam News"],
+            }
+            with patch(
+                "deck_assist.voice_session.transcribe_audio_clip",
+                return_value=(False, "", "HTTP 503 busy", None),
+            ), patch(
+                "deck_assist.qa_pipeline.gather_free_live_context",
+                return_value=fake_ctx,
+            ) as fetch_mock:
+                res = await ctrl.transcribe_and_assist(
+                    self._make_loud_wav_b64(), "audio/wav", "SteamOS Home", "", '{"is_game":false}'
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["tipData"]["detectedSubject"], "Stardew Valley")
+            self.assertTrue(res["tipData"]["usedSearch"])
+            self.assertEqual(res["tipData"]["searchSources"], ["Steam News"])
+            fetch_mock.assert_called_once_with(
+                "What is the latest patch for Stardew Valley?",
+                "Stardew Valley",
+                0,
+                True,
+                prefer_game_news=True,
+            )
+            state = await ctrl.get_voice_state()
+            self.assertEqual(state["state"], VoiceState.IDLE.value)
+            self.assertEqual(state["transcript"], "What is the latest patch for this game?")
+            self.assertEqual(state["tipData"]["title"], "Stardew Valley 1.6.15")
+            self.assertGreaterEqual(state["seq"], 1)
+
+        asyncio.run(run())
+
+    def test_transcribe_and_assist_gate_auth_and_empty_error_paths(self):
+        ctrl = VoiceSessionController(
+            settings=self.store,
+            gemini=StubGeminiClient({}),
+            live_ws=self.live_ws,
+            steam=self.steam,
+            history=self.history,
+        )
+
+        async def run():
+            # 1) Silent audio rejected by sensitivity gate
+            silent_res = await ctrl.transcribe_and_assist(self._make_silent_wav_b64(), "audio/wav", "Elden Ring")
+            self.assertIn("error", silent_res)
+            state = await ctrl.get_voice_state()
+            self.assertEqual(state["state"], VoiceState.IDLE.value)
+            self.assertTrue(state["error"])
+
+            # 2) Auth error stops before multimodal fallback
+            with patch(
+                "deck_assist.voice_session.transcribe_audio_clip",
+                return_value=(False, "", "HTTP 403 API_KEY_INVALID", "Gemini API key was rejected."),
+            ), patch("deck_assist.voice_session.capture_screen_snapshot_sync", return_value=("", "")), patch(
+                "deck_assist.voice_session.run_multimodal_voice_qa_turn"
+            ) as mm_mock:
+                auth_res = await ctrl.transcribe_and_assist(self._make_loud_wav_b64(), "audio/wav", "Elden Ring")
+            self.assertIn("rejected", auth_res["error"])
+            mm_mock.assert_not_called()
+
+            # 3) Empty/inaudible transcript from STT records error
+            with patch(
+                "deck_assist.voice_session.transcribe_audio_clip",
+                return_value=(True, "[inaudible]", "", None),
+            ), patch("deck_assist.voice_session.capture_screen_snapshot_sync", return_value=("", "")):
+                empty_res = await ctrl.transcribe_and_assist(self._make_loud_wav_b64(), "audio/wav", "Elden Ring")
+            self.assertIn("No clear speech", empty_res["error"])
+
+            # 4) Missing Gemini key returns immediately
+            with tempfile.TemporaryDirectory() as no_key_dir:
+                empty_store = SettingsStore(os.path.join(no_key_dir, "settings.json"))
+                no_key_ctrl = VoiceSessionController(
+                    settings=empty_store,
+                    gemini=StubGeminiClient({}),
+                    live_ws=LiveWsPool(empty_store.get_api_key, lambda: 75),
+                    steam=self.steam,
+                    history=self.history,
+                )
+                with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+                    nk_res = await no_key_ctrl.transcribe_and_assist(self._make_loud_wav_b64(), "audio/wav")
+                self.assertIn("Gemini Voice key", nk_res["error"])
+
+        asyncio.run(run())
+
+    def test_complete_voice_assist_missing_audio_and_needs_screen_retry(self):
+        ctrl = VoiceSessionController(
+            settings=self.store,
+            gemini=StubGeminiClient({
+                "title": "Need Screen",
+                "tip": "I need to look at your screen.",
+                "actionCue": "Capture screen",
+                "category": "Combat",
+                "contextScope": "game",
+                "needsScreen": True,
+            }),
+            live_ws=self.live_ws,
+            steam=self.steam,
+            history=self.history,
+        )
+
+        async def run():
+            # Neither transcript nor pending audio
+            miss = await ctrl.complete_voice_assist("", "Elden Ring", "", '{"is_game":true}', False, True)
+            self.assertIn("No spoken question", miss["error"])
+
+            # needsScreen retry preserves transcript in _retry for subsequent retry
+            retry_res = await ctrl.complete_voice_assist(
+                "What is this debuff icon?", "Elden Ring", "", '{"is_game":true}', False, True
+            )
+            self.assertTrue(retry_res["ok"])
+            self.assertTrue(retry_res["needs_screen_retry"])
+            self.assertEqual(ctrl._retry.transcript, "What is this debuff icon?")
+
+            # push_web_live_pcm rejects gracefully while idle
+            push_res = await ctrl.push_web_live_pcm(base64.b64encode(b"\x00\x00" * 160).decode("ascii"))
+            self.assertFalse(push_res["ok"])
+
+        asyncio.run(run())
+
+    def test_stop_native_voice_capture_live_hint_fallback_rules(self):
+        ctrl = VoiceSessionController(
+            settings=self.store,
+            gemini=StubGeminiClient({
+                "title": "Fallback Tip",
+                "tip": "Use fire pots.",
+                "actionCue": "Throw fire pot",
+                "category": "Combat",
+                "contextScope": "game",
+                "needsScreen": False,
+            }),
+            live_ws=self.live_ws,
+            steam=self.steam,
+            history=self.history,
+        )
+        ctrl._voice_live_transcript = "How do I beat this tree boss?"
+
+        async def run():
+            # Generic failure WITH live_hint falls back to ask_gemini(live_hint)
+            with patch.object(
+                ctrl, "_collect_native_wav_b64", return_value=(self._make_loud_wav_b64(), "")
+            ), patch.object(
+                ctrl, "transcribe_and_assist", return_value={"error": "Upstream STT failure"}
+            ), patch.object(
+                ctrl, "ask_gemini", return_value={"ok": True, "tipData": {"title": "Fallback Tip"}}
+            ) as ask_mock:
+                res_fb = await ctrl.stop_native_voice_capture("Elden Ring")
+            self.assertTrue(res_fb["ok"])
+            ask_mock.assert_called_once()
+            self.assertEqual(ask_mock.call_args.args[0], "How do I beat this tree boss?")
+
+            # "no speech" / "sensitivity gate" / "temporarily busy" MUST NOT fall back
+            for blocked_err in (
+                "No speech detected.",
+                "Audio below sensitivity gate.",
+                "AI is temporarily busy.",
+            ):
+                with patch.object(
+                    ctrl, "_collect_native_wav_b64", return_value=(self._make_loud_wav_b64(), "")
+                ), patch.object(
+                    ctrl, "transcribe_and_assist", return_value={"error": blocked_err}
+                ), patch.object(ctrl, "ask_gemini") as no_ask_mock:
+                    res_no = await ctrl.stop_native_voice_capture("Elden Ring")
+                self.assertEqual(res_no["error"], blocked_err)
+                no_ask_mock.assert_not_called()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -89,6 +89,28 @@ class SettingsStoreTests(unittest.TestCase):
                 self.assertEqual(store.get_api_key("openrouter"), "")
                 self.assertFalse(store.build_provider_status()["openrouter"]["has_key"])
 
+    def test_corrupt_disk_json_and_extreme_clamping_recover_safely(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "settings.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write("{corrupt json!!!")
+            store = SettingsStore(cfg_path)
+            store.load()
+            self.assertEqual(store.get_mic_sensitivity(), 75)
+
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write('["not", "a", "dict"]')
+            store2 = SettingsStore(cfg_path)
+            store2.load()
+            self.assertEqual(store2.get_mic_sensitivity(), 75)
+
+            pub_low = store.apply_update({"mic_sensitivity": -50})
+            self.assertEqual(pub_low["mic_sensitivity"], 0)
+            self.assertEqual(pub_low["gate_threshold"], 55)
+
+            pub_nan = store.apply_update({"mic_sensitivity": "not-a-number"})
+            self.assertEqual(pub_nan["mic_sensitivity"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

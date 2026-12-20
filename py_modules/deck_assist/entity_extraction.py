@@ -199,7 +199,7 @@ def extract_candidate_titles(
         return ([active_clean], True)
 
     # Token fallback preserving digits (e.g. "2", "3") and meaningful title words
-    stripped_q = _CLEAN_FALLBACK_STR(q_clean)
+    stripped_q = _clean_fallback_str(q_clean)
     if stripped_q and _meaningful_tokens(stripped_q):
         return ([stripped_q[:80]], False)
 
@@ -209,11 +209,122 @@ def extract_candidate_titles(
     return ([], False)
 
 
-def _CLEAN_FALLBACK_STR(q_clean: str) -> str:
+def _clean_fallback_str(q_clean: str) -> str:
     txt = _LEADING_NOISE_RE.sub("", q_clean).strip(" ?.,!\"'")
     txt = _TAIL_CUT_RE.sub("", txt).strip(" ?.,!\"'")
     txt = _MEDIA_SUFFIX_RE.sub("", txt).strip(" ?.,!\"'")
     return txt
+
+
+_DEICTIC_ONLY_TOKENS = frozenset({
+    "it", "this", "that", "these", "those", "them", "they", "here", "there",
+    "game", "games", "app", "title", "one", "item", "thing", "screen", "page",
+    "store", "library", "home", "steam", "steamos", "deck", "released", "release",
+    "patch", "patches", "update", "updates", "price", "cost", "sale", "discount",
+    "new", "latest", "newest", "current", "recent", "out", "yet", "verified",
+    "playable", "compatible", "proton", "protondb", "worth", "buying", "playing",
+    "mean", "means", "icon", "symbol", "button", "error", "warning", "boss",
+    "enemy", "weapon", "skill", "ability", "quest", "puzzle", "door", "gate",
+    "menu", "dialog", "dialogue", "prompt", "highlighted", "selected",
+})
+
+_NON_GAME_UI_SUBJECTS = frozenset({
+    "steamos home", "steamos session", "steam deck session", "steam deck",
+    "library", "home", "store", "settings", "downloads", "media", "friends",
+    "unknown", "none", "n a", "na",
+})
+
+_URL_FRAGMENT_RE = re.compile(r"(?:https?://\S+|www\.\S+)", re.IGNORECASE)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_DEICTIC_GAME_REF_RE = re.compile(
+    r"\b(?:this|the|that)\s+(?:video\s+|pc\s+|steam\s+)?(?:game|title|app)\b",
+    re.IGNORECASE,
+)
+
+
+def sanitize_detected_subject(raw: object) -> str:
+    """Sanitize a visually detected game/app title from model JSON output."""
+    if not isinstance(raw, str):
+        return ""
+    txt = _URL_FRAGMENT_RE.sub(" ", raw)
+    txt = _CONTROL_CHARS_RE.sub(" ", txt)
+    txt = " ".join(txt.split()).strip(" `\"'.,:;!?()[]{}")
+    if not txt:
+        return ""
+    txt = txt[:80].strip()
+    norm = normalize_for_match(txt)
+    if not norm or len(norm) < 2:
+        return ""
+    if norm in _SELF_REF_TITLES or norm in _NON_GAME_UI_SUBJECTS:
+        return ""
+    return txt
+
+
+def has_explicit_query_subject(
+    question: str,
+    active_title: str = "",
+    is_game: bool = True,
+) -> bool:
+    """Return True when the prompt explicitly names a game/entity rather than pointing visually."""
+    q_clean = " ".join(str(question or "").split())
+    if not q_clean:
+        return False
+    q_norm = normalize_for_match(q_clean)
+    active_clean = str(active_title or "").strip()
+    active_norm = normalize_for_match(active_clean)
+
+    if is_game and active_clean and active_norm and active_norm in q_norm:
+        return True
+
+    for pat in _ANCHOR_PATTERNS:
+        m = pat.search(q_clean)
+        if not m:
+            continue
+        cleaned = _clean_candidate_span(m.group(1))
+        cleaned_norm = normalize_for_match(cleaned)
+        if not cleaned or not cleaned_norm or cleaned_norm in _SELF_REF_TITLES:
+            continue
+        if cleaned_norm in _NON_GAME_UI_SUBJECTS:
+            continue
+        tokens = [t for t in _meaningful_tokens(cleaned) if t not in _DEICTIC_ONLY_TOKENS]
+        if tokens:
+            return True
+
+    stripped_q = _clean_fallback_str(q_clean)
+    fallback_tokens = [t for t in _meaningful_tokens(stripped_q) if t not in _DEICTIC_ONLY_TOKENS]
+    # Guard against questions like "is this game released?" or "latest patch"
+    # where stopwords/deictic terms leave no concrete named entity.
+    if fallback_tokens and not _DEICTIC_GAME_REF_RE.search(q_clean):
+        return True
+    return False
+
+
+def should_defer_search_for_vision(
+    question: str,
+    has_vision: bool,
+    is_game: bool = True,
+    active_title: str = "",
+) -> bool:
+    """Defer Stage-A live search until vision reads the visible title when the prompt lacks a named subject."""
+    if not has_vision:
+        return False
+    return not has_explicit_query_subject(question, active_title=active_title, is_game=is_game)
+
+
+def build_subject_grounded_question(question: str, detected_subject: str) -> str:
+    """Inject a visually detected title into a deictic question so live APIs target the right entity."""
+    q_clean = " ".join(str(question or "").split()).strip()
+    subject = sanitize_detected_subject(detected_subject)
+    if not subject:
+        return q_clean
+    if not q_clean:
+        return subject
+    if normalize_for_match(subject) in normalize_for_match(q_clean):
+        return q_clean
+    replaced, count = _DEICTIC_GAME_REF_RE.subn(subject, q_clean, count=1)
+    if count > 0:
+        return replaced
+    return f"{subject}: {q_clean}"
 
 
 def has_game_entity_signal(question: str, is_game: bool = True) -> bool:

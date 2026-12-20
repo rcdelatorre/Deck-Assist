@@ -39,7 +39,7 @@ class Plugin:
             self._gemini.ssl_context,
             logger=decky.logger,
         )
-        self._steam = SteamContextResolver(self._decky_user)
+        self._steam = SteamContextResolver(self._decky_user, logger=decky.logger)
         self._history = ConversationHistory(max_turns=4)
         self._voice = VoiceSessionController(
             settings=self._store,

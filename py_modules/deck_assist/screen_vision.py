@@ -13,6 +13,14 @@ from .audio_dsp import resolve_audio_env
 from .steam_context import get_deck_home_dir
 
 
+def _debug_log(logger, message: str) -> None:
+    if logger is not None and hasattr(logger, "debug"):
+        try:
+            logger.debug(message)
+        except Exception:
+            pass
+
+
 def should_capture_vision(transcript: str, is_game: bool = True) -> bool:
     """Heuristic gate determining whether a question needs a live screen peek."""
     q = " ".join(str(transcript or "").strip().lower().split())
@@ -136,7 +144,7 @@ def _list_drm_cards() -> list:
             for name in sorted(os.listdir("/dev/dri")):
                 if re.match(r"^card\d+$", name):
                     all_cards.append(os.path.join("/dev/dri", name))
-    except Exception:
+    except OSError:
         pass
     try:
         if os.path.isdir("/sys/class/drm"):
@@ -155,17 +163,17 @@ def _list_drm_cards() -> list:
                     if os.path.isfile(ep):
                         with open(ep, "r", encoding="utf-8", errors="ignore") as f:
                             enabled_txt = f.read().strip().lower()
-                except Exception:
+                except OSError:
                     pass
                 try:
                     if os.path.isfile(sp):
                         with open(sp, "r", encoding="utf-8", errors="ignore") as f:
                             status_txt = f.read().strip().lower()
-                except Exception:
+                except OSError:
                     pass
                 if enabled_txt == "enabled" or status_txt == "connected":
                     active_cards.append(card_dev)
-    except Exception:
+    except OSError:
         pass
     for card in all_cards:
         if card not in active_cards:
@@ -186,7 +194,7 @@ def _list_wayland_displays(rdir: str) -> list:
                 gamescope_socks.append(name)
             elif name.startswith("wayland-"):
                 other_socks.append(name)
-    except Exception:
+    except OSError:
         pass
     return gamescope_socks + other_socks
 
@@ -201,7 +209,7 @@ def _list_x11_displays() -> list:
                     nums.append(int(name[1:]))
             for num in sorted(set(nums)):
                 displays.append(f":{num}")
-        except Exception:
+        except OSError:
             pass
     env_disp = os.environ.get("DISPLAY", "").strip()
     if env_disp and env_disp not in displays:
@@ -220,7 +228,7 @@ def _resolve_display_env(decky_user: str = "") -> dict:
                 for name in sorted(os.listdir(rdir)):
                     if name.startswith("xauth_"):
                         xauth_candidates.append(os.path.join(rdir, name))
-            except Exception:
+            except OSError:
                 pass
         home_dir = get_deck_home_dir(decky_user)
         if home_dir:
@@ -284,7 +292,7 @@ def _find_pipewire_video_targets(env: dict) -> list:
                         bucket.append(("target-object", node_name))
                 for prop, val in running + other:
                     _add(prop, val)
-        except Exception:
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
             pass
     _add("target-object", "gamescope")
     return targets[:4]
@@ -334,7 +342,7 @@ def _is_non_black_jpeg(jpeg_bytes: bytes, env: dict) -> bool:
             if max_luma < 14 or (mean_luma < 3.0 and bright_px < 6):
                 return False
             return True
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return len(jpeg_bytes) > 8500
 
@@ -358,8 +366,8 @@ def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2
             )
             if proc.returncode == 0 and _is_non_black_jpeg(proc.stdout, env):
                 return base64.b64encode(proc.stdout).decode("ascii")
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            _debug_log(logger, f"Screen capture command failed ({cmd[0] if cmd else '?'}): {exc}")
         return ""
 
     # Tier 1: DRM/KMS scanout via ffmpeg kmsgrab (captures Gamescope Home + Games + Overlay directly)
@@ -443,8 +451,8 @@ def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2
                         img_bytes = f.read()
                     if _is_non_black_jpeg(img_bytes, env):
                         return (base64.b64encode(img_bytes).decode("ascii"), "image/jpeg")
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                _debug_log(logger, f"PipeWire screen capture failed ({prop_name}={prop_val}): {exc}")
             finally:
                 if tmp_jpg and os.path.exists(tmp_jpg):
                     try:

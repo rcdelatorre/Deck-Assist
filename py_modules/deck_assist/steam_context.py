@@ -36,12 +36,20 @@ def is_non_game_title(title: str) -> bool:
     )
 
 
+def _debug_log(logger, message: str) -> None:
+    if logger is not None and hasattr(logger, "debug"):
+        try:
+            logger.debug(message)
+        except Exception:
+            pass
+
+
 def get_deck_home_dir(decky_user: str = "") -> str:
     user_name = decky_user or os.environ.get("SUDO_USER", "") or "deck"
     if user_name and user_name != "root":
         try:
             return pwd.getpwnam(user_name).pw_dir
-        except Exception:
+        except KeyError:
             pass
     if os.path.isdir("/home/deck"):
         return "/home/deck"
@@ -73,7 +81,7 @@ def parse_json_dict(raw) -> dict:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError):
             pass
     return {}
 
@@ -161,8 +169,9 @@ def format_telemetry_lines(ctx: dict) -> list:
 class SteamContextResolver:
     """Caches Steam library manifests, shortcuts, Proton tools, and live session state."""
 
-    def __init__(self, decky_user: str = ""):
+    def __init__(self, decky_user: str = "", logger=None):
         self._decky_user = decky_user
+        self._logger = logger
         self._appid_title_cache: dict = {}
         self._library_dirs_cache: list = []
         self._library_dirs_cache_ts = 0.0
@@ -203,8 +212,8 @@ class SteamContextResolver:
                         cand = os.path.join(lib_path.replace("\\\\", "/"), "steamapps")
                         if os.path.isdir(cand) and cand not in seen:
                             seen.append(cand)
-                except Exception:
-                    pass
+                except OSError as exc:
+                    _debug_log(self._logger, f"Failed reading libraryfolders.vdf ({vdf}): {exc}")
         self._library_dirs_cache = seen
         self._library_dirs_cache_ts = now
         return seen
@@ -229,8 +238,8 @@ class SteamContextResolver:
                                 self._appid_title_cache.pop(oldest_key, None)
                             self._appid_title_cache[appid] = name
                             return name
-                except Exception:
-                    pass
+                except OSError as exc:
+                    _debug_log(self._logger, f"Failed reading appmanifest {acf_path}: {exc}")
         return ""
 
     def read_steam_compat_tool_sync(self, appid: int) -> str:
@@ -259,8 +268,8 @@ class SteamContextResolver:
                         break
                 if label:
                     break
-            except Exception:
-                pass
+            except OSError as exc:
+                _debug_log(self._logger, f"Failed reading compat tool config ({cfg_path}): {exc}")
         if len(self._compat_tool_cache) >= 16:
             oldest = next(iter(self._compat_tool_cache))
             self._compat_tool_cache.pop(oldest, None)
@@ -282,7 +291,8 @@ class SteamContextResolver:
                 continue
             try:
                 user_ids = [d for d in os.listdir(ud) if d.isdigit()]
-            except Exception:
+            except OSError as exc:
+                _debug_log(self._logger, f"Failed listing Steam userdata ({ud}): {exc}")
                 continue
             for uid in user_ids:
                 sc_path = os.path.join(ud, uid, "config", "shortcuts.vdf")
@@ -305,8 +315,8 @@ class SteamContextResolver:
                         exe_str = m_exe.group(1).decode("utf-8", errors="ignore").strip().strip('"') if m_exe else ""
                         exe_base = os.path.basename(exe_str).lower() if exe_str else ""
                         parsed.append((app_name, sc_appid_u32, sc_appid_signed, exe_base))
-                except Exception:
-                    pass
+                except (OSError, struct.error, ValueError) as exc:
+                    _debug_log(self._logger, f"Failed parsing shortcuts.vdf ({sc_path}): {exc}")
         self._shortcuts_cache = parsed
         self._shortcuts_cache_ts = now
         return parsed
@@ -325,7 +335,7 @@ class SteamContextResolver:
             return ("", 0, "")
         try:
             pids = [entry for entry in os.listdir("/proc") if entry.isdigit()]
-        except Exception:
+        except OSError:
             return ("", 0, "")
         fallback_folder = ""
         proton_hint = ""
@@ -338,7 +348,7 @@ class SteamContextResolver:
                 if not raw_cmd:
                     continue
                 cmd_str = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-            except Exception:
+            except OSError:
                 continue
 
             lower_cmd = cmd_str.lower()
@@ -380,7 +390,7 @@ class SteamContextResolver:
                         sc_name, sc_aid = self.read_non_steam_shortcut_sync(aid, cmd_str)
                         if sc_name:
                             return (sc_name, sc_aid or aid, proton_hint)
-                except Exception:
+                except OSError:
                     pass
 
         if cmd_snippets:
@@ -414,8 +424,8 @@ class SteamContextResolver:
                 perf["hardwareModel"] = "Steam Deck LCD"
             elif prod:
                 perf["hardwareModel"] = prod[:36]
-        except Exception:
-            pass
+        except OSError as exc:
+            _debug_log(self._logger, f"Failed reading DMI hardware model: {exc}")
 
         try:
             for bat in ("BAT1", "BAT0"):
@@ -433,8 +443,8 @@ class SteamContextResolver:
                         if uw > 0:
                             perf["powerDrawWatts"] = round(uw / 1_000_000.0, 1)
                 break
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            _debug_log(self._logger, f"Failed reading battery telemetry: {exc}")
 
         try:
             if os.path.isdir("/sys/class/hwmon"):
@@ -457,15 +467,15 @@ class SteamContextResolver:
                                 rpm = int(ff.read().strip())
                                 if rpm >= 0:
                                     perf["fanRpm"] = rpm
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            _debug_log(self._logger, f"Failed reading hwmon telemetry: {exc}")
 
         try:
             home = get_deck_home_dir(self._decky_user)
             du = shutil.disk_usage(home if os.path.isdir(home) else "/")
             perf["freeStorageGb"] = int(round(du.free / (1024 ** 3)))
-        except Exception:
-            pass
+        except OSError as exc:
+            _debug_log(self._logger, f"Failed reading free storage: {exc}")
 
         return perf
 
@@ -480,7 +490,7 @@ class SteamContextResolver:
         clean_title = str(frontend_title or meta.get("title") or meta.get("gameTitle") or "").strip()[:120]
         try:
             aid = int(frontend_appid or meta.get("appid") or meta.get("appId") or 0)
-        except Exception:
+        except (TypeError, ValueError):
             aid = 0
 
         cache_key = (clean_title, aid)

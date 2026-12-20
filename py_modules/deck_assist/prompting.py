@@ -6,6 +6,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from .config_loader import GEMINI_CONFIG, get_provider_spec, normalize_provider_id
+from .entity_extraction import sanitize_detected_subject
 from .search_grounding import (
     clean_prose_fallback,
     extract_json_object,
@@ -28,6 +29,8 @@ def _build_schema(
     props["needsScreen"] = {"type": "BOOLEAN", "description": desc["needsScreen"]}
     if include_search and "needsWebSearch" in desc:
         props["needsWebSearch"] = {"type": "BOOLEAN", "description": desc["needsWebSearch"]}
+    if include_search and "detectedSubject" in desc:
+        props["detectedSubject"] = {"type": "STRING", "description": desc["detectedSubject"]}
     return {
         "type": "OBJECT",
         "properties": props,
@@ -225,6 +228,8 @@ def build_json_contract_appendix(include_search: bool = False) -> str:
     ]
     if include_search and "needsWebSearch" in schema_desc:
         fields.append(f'- "needsWebSearch": boolean — {schema_desc["needsWebSearch"]}')
+    if include_search and "detectedSubject" in schema_desc:
+        fields.append(f'- "detectedSubject": string — {schema_desc["detectedSubject"]}')
     return (
         "OUTPUT FORMAT: Reply with a single valid JSON object ONLY (no markdown fences, no prose outside JSON) "
         "containing these exact keys:\n" + "\n".join(fields)
@@ -277,14 +282,22 @@ def _build_vision_line(
     allow_screen_retry: bool,
 ) -> str:
     if has_vision:
+        subject_hint = (
+            " If the screenshot shows a game, store page, or app title and the player asks about it without naming it "
+            '(e.g. "this game", "this", "what\'s on screen"), set detectedSubject to the exact visible title.'
+        )
         if has_active_game:
             return (
                 "LIVE SCREEN SNAPSHOT ATTACHED: Inspect the attached full-screen unobstructed game snapshot "
-                "(HUD, menus, enemies, inventory, icons, and text) accurately. Set needsScreen=false.\n"
+                "(HUD, menus, enemies, inventory, icons, and text) accurately. Set needsScreen=false."
+                + subject_hint
+                + "\n"
             )
         return (
             "LIVE SCREEN SNAPSHOT ATTACHED: The player is on SteamOS Home/Library/Store. Inspect the attached "
-            "full-screen unblurred SteamOS snapshot accurately to answer what is visible on screen. Set needsScreen=false.\n"
+            "full-screen unblurred SteamOS snapshot accurately to answer what is visible on screen. Set needsScreen=false."
+            + subject_hint
+            + "\n"
         )
     if vision_enabled and allow_screen_retry:
         return (
@@ -359,7 +372,9 @@ def _build_search_rule(
             "whenever answering accurately could depend on post-cutoff or mutable facts—including live-service "
             "meta/tier lists/builds, items, crafting recipes, stats, or mechanics in actively updated games that may "
             "have been added, removed, or rebalanced, as well as recent patches, releases, sequels, prices, ProtonDB "
-            "compatibility, or uncertain real-world facts. NEVER guess outdated values. Keep needsWebSearch=false only "
+            "compatibility, or uncertain real-world facts. If the player points at a game/app on screen without naming it, "
+            "populate detectedSubject with the exact visible title AND set needsWebSearch=true so live public APIs can "
+            "fetch verified data for that title. NEVER guess outdated values. Keep needsWebSearch=false only "
             "for timeless core controls, static story/lore, or stable mechanics you are 100% certain of."
         )
     return ""
@@ -441,12 +456,14 @@ def normalize_tip(
     clean_pid = str(provider_id or "").strip()
     clean_plabel = str(provider_label or "").strip()
     clean_fallback_note = str(fallback_note or "").strip()
+
     parsed = extract_json_object(raw)
     if isinstance(parsed, dict):
         raw_scope = str(parsed.get("contextScope") or "").strip().lower()
         scope = raw_scope if raw_scope in ("game", "general") else default_scope
         raw_cat = str(parsed.get("category") or "").strip()
         category = raw_cat if raw_cat in VALID_CATEGORIES else "Answer"
+
         tip_obj: Dict[str, Any] = {
             "title": str(parsed.get("title") or "Deck Assist")[:72],
             "tip": str(parsed.get("tip") or raw)[:900],
@@ -461,6 +478,10 @@ def normalize_tip(
             "needsWebSearch": bool(parsed.get("needsWebSearch", False)),
             "gameTitle": game_title if is_game else "SteamOS Home",
         }
+
+        detected_subject = sanitize_detected_subject(parsed.get("detectedSubject", ""))
+        if detected_subject:
+            tip_obj["detectedSubject"] = detected_subject
     else:
         clean_fallback = clean_prose_fallback(raw) or str(raw or "")
         tip_obj = {
@@ -477,10 +498,12 @@ def normalize_tip(
             "needsWebSearch": False,
             "gameTitle": game_title if is_game else "SteamOS Home",
         }
+
     if clean_pid:
         tip_obj["providerId"] = clean_pid
     if clean_plabel:
         tip_obj["providerLabel"] = clean_plabel
     if clean_fallback_note:
         tip_obj["fallbackNote"] = clean_fallback_note
+
     return tip_obj

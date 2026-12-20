@@ -216,18 +216,18 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
 
 - **Frontend (`src/`)**: Modular TypeScript + React UI (`"strict": true`, `"noImplicitAny": true`) using `@decky/api` & `@decky/ui`:
   - `src/index.tsx`, `src/api.ts`, `src/types.ts`, `src/state/qamStore.ts` — QAM entry point, Decky RPC bindings, shared provider specs, and navigation/voice state store.
-  - `src/hooks/useQamFocusNavigation.ts`, `src/hooks/useVoiceAssistantActions.ts`, `src/hooks/useWebAudioCapture.ts` — D-Pad focus restoration, voice turn lifecycle, and Web Audio capture fallback.
+  - `src/hooks/useQamFocusNavigation.ts`, `src/hooks/useScreenPeek.ts`, `src/hooks/useVoiceAssistantActions.ts`, `src/hooks/useWebAudioCapture.ts` — D-Pad focus restoration, QAM Auto-Peek screen capture coordination, voice turn lifecycle, and Web Audio capture fallback.
   - `src/components/` (`VoiceControlSection.tsx`, `ResponseCard.tsx`, `ApiKeySection.tsx`, `PreferencesSection.tsx`, `PreferencesGuideModal.tsx`, `SteamContextCard.tsx`, `Icons.tsx`) — Modular QAM panels and controller-navigable guide modal.
-  - `src/utils/` (`audio.ts`, `qamScroll.ts`, `steamClient.ts`) — PCM/WAV encoding, smart QAM scroll clamping, and Steam client context extraction.
+  - `src/utils/` (`audio.ts`, `qamScroll.ts`, `steamClient.ts`, `tipFormatting.ts`) — PCM/WAV encoding, smart QAM scroll clamping, Steam client context extraction, and response block formatting.
 - **Backend (`main.py` + `py_modules/deck_assist/`)**: Zero-dependency Python 3.11 standard library modules driven by shared `gemini_config.json` and `provider_config.json`:
-  - `gemini_client.py`, `openai_compat_client.py`, `http_pool.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` / Bearer headers), OpenAI-compatible SSE client for OpenRouter (`openrouter/free`) with reasoning exclusion, `response_format` retry stripping, and inline error inspection, RFC 6455 Live WebSocket client & hedged model failover.
+  - `gemini_client.py`, `openai_compat_client.py`, `http_pool.py`, `sse_parsers.py`, `live_ws.py`, `prompting.py` & `config_loader.py` — Keep-alive HTTPS REST (`x-goog-api-key` / Bearer headers), OpenAI-compatible SSE client for OpenRouter (`openrouter/free`) with reasoning exclusion, `response_format` retry stripping, and inline error inspection, pure SSE/payload parsers, RFC 6455 Live WebSocket client & hedged model failover.
   - `qa_pipeline.py`, `voice_session.py`, `search_grounding.py`, `entity_extraction.py`, `public_http.py`, `live_gaming_apis.py`, `open_web_apis.py` & `native_capture.py` — Two-stage Q&A orchestration with Auto-Peek retry, bidirectional **OpenRouter ↔ Gemini** per-turn fallback with provider attribution, smart live-intent gating, sequel-aware entity extraction & relevance scoring, thread-safe public HTTP/TTL cache & zero-key Steam/ProtonDB/Wikipedia/Hacker News live JSON enrichment, typed `VoiceState` state machine, and native subprocess PCM capture.
   - `settings_store.py` — Atomic `0600` local multi-provider settings persistence, key masking, and bounded conversation history.
   - `steam_context.py` — Steam library VDF/ACF, non-Steam `shortcuts.vdf`, `/proc` process detection, and `/sys` hardware telemetry.
   - `screen_vision.py` — 4-tier compositor capture (`kmsgrab`, PipeWire GStreamer, Wayland `grim`, X11), black-frame rejection, and visual-intent gating.
   - `audio_dsp.py` — PCM16 WAV framing, silence trimming, speech gate, gain scaling, and PipeWire/Pulse environment resolution.
   - `wifi_key_server.py` & `qr_encoder.py` — Ephemeral PIN-locked LAN key receiver (supporting any configured provider) and pure-Python ISO/IEC 18004 QR generator.
-- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_entity_extraction.py`, `test_gemini_client.py`, `test_openai_compat.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
+- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_entity_extraction.py`, `test_gemini_client.py`, `test_openai_compat.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_public_http_and_config.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_sse_parsers.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
 
 ---
 

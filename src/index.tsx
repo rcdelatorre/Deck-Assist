@@ -43,6 +43,7 @@ const QAM_PLUGIN_CSS = `
     outline: none !important;
     transition: border-color 120ms ease, box-shadow 120ms ease;
   }
+
   .da-response-card:focus,
   .da-response-card.gpfocus,
   .da-response-card.gpfocuswithin,
@@ -50,6 +51,7 @@ const QAM_PLUGIN_CSS = `
     border-color: #38BDF8 !important;
     box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28), 0 8px 20px rgba(0, 0, 0, 0.42) !important;
   }
+
   .da-context-card {
     width: 100%;
     box-sizing: border-box;
@@ -68,6 +70,7 @@ const QAM_PLUGIN_CSS = `
     white-space: normal !important;
     transition: border-color 120ms ease, box-shadow 120ms ease;
   }
+
   .da-context-card:focus,
   .da-context-card.gpfocus,
   .da-context-card.gpfocuswithin {
@@ -75,6 +78,7 @@ const QAM_PLUGIN_CSS = `
     box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.24) !important;
     outline: none !important;
   }
+
   .da-provider-track {
     width: 100% !important;
     max-width: 100% !important;
@@ -89,6 +93,7 @@ const QAM_PLUGIN_CSS = `
     border: 1px solid rgba(148, 163, 184, 0.22);
     overflow: hidden;
   }
+
   .da-provider-seg {
     width: 100% !important;
     max-width: 100% !important;
@@ -110,12 +115,14 @@ const QAM_PLUGIN_CSS = `
     outline: none !important;
     transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
   }
+
   .da-provider-seg.da-provider-seg-active {
     background: rgba(30, 58, 95, 0.72) !important;
     border-color: rgba(56, 189, 248, 0.45) !important;
     box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.14) !important;
     color: #F8FAFC !important;
   }
+
   .da-provider-seg:focus,
   .da-provider-seg.gpfocus,
   .da-provider-seg.gpfocuswithin {
@@ -124,6 +131,7 @@ const QAM_PLUGIN_CSS = `
     box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.50) !important;
     outline: none !important;
   }
+
   .da-provider-seg.da-provider-seg-active:focus,
   .da-provider-seg.da-provider-seg-active.gpfocus,
   .da-provider-seg.da-provider-seg-active.gpfocuswithin {

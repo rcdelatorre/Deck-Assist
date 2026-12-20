@@ -109,6 +109,41 @@ class SteamContextTests(unittest.TestCase):
                 self.assertIn("Achievements 18/42", joined)
                 self.assertIn("40 FPS cap", joined)
 
+    def test_malformed_files_and_meta_degrade_gracefully_with_debug_log(self):
+        debug_msgs = []
+
+        class StubLogger:
+            def debug(self, msg: str):
+                debug_msgs.append(msg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            userdata_cfg = Path(tmp) / ".local/share/Steam/userdata/999/config"
+            userdata_cfg.mkdir(parents=True, exist_ok=True)
+            # Truncated binary shortcut blob missing int32 payload
+            (userdata_cfg / "shortcuts.vdf").write_bytes(b"\x00shortcuts\x00\x000\x00\x02appid\x01")
+
+            resolver = SteamContextResolver(logger=StubLogger())
+            with mock.patch("deck_assist.steam_context.get_deck_home_dir", return_value=tmp):
+                self.assertEqual(resolver.lookup_steam_appid_name(999999), "")
+                self.assertEqual(resolver.read_steam_compat_tool_sync(999999), "")
+                sc_name, sc_id = resolver.read_non_steam_shortcut_sync(appid=0x80000001)
+                self.assertEqual((sc_name, sc_id), ("", 0))
+
+                ctx = resolver.resolve_game_context_sync(
+                    frontend_title="SteamOS Home",
+                    frontend_appid=0,
+                    frontend_meta="{not valid json",
+                    force_refresh=True,
+                )
+                self.assertFalse(ctx["is_game"])
+                self.assertEqual(ctx["title"], "SteamOS Home")
+
+                # Force cache refresh and simulate unreadable shortcuts.vdf -> logs via injected logger
+                resolver._shortcuts_cache_ts = 0.0
+                with mock.patch("builtins.open", side_effect=OSError("permission denied")):
+                    self.assertEqual(resolver.read_non_steam_shortcut_sync(appid=0x80000001), ("", 0))
+                self.assertTrue(any("shortcuts.vdf" in m for m in debug_msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,11 +5,15 @@ import unittest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "py_modules")))
 
 from deck_assist.entity_extraction import (
+    build_subject_grounded_question,
     extract_candidate_titles,
     extract_sequel_markers,
+    has_explicit_query_subject,
     has_game_entity_signal,
     is_wikipedia_title_relevant,
+    sanitize_detected_subject,
     score_steam_store_candidate,
+    should_defer_search_for_vision,
 )
 
 
@@ -108,6 +112,36 @@ class EntityExtractionTests(unittest.TestCase):
             ["League of Legends"], "CONVERGENCE: A League of Legends Story", "app"
         )
         self.assertLess(lol_spinoff, 35.0)
+
+    def test_v109_vision_subject_helpers(self):
+        self.assertEqual(sanitize_detected_subject("  Stardew Valley\n "), "Stardew Valley")
+        self.assertEqual(sanitize_detected_subject("Hades II https://store.steampowered.com/app/1"), "Hades II")
+        self.assertEqual(sanitize_detected_subject("this game"), "")
+        self.assertEqual(sanitize_detected_subject("SteamOS Home"), "")
+        self.assertEqual(sanitize_detected_subject("Steam Deck"), "")
+        self.assertEqual(len(sanitize_detected_subject("A" * 120)), 80)
+
+        self.assertFalse(has_explicit_query_subject("What is the latest patch for this game?", "SteamOS Home", False))
+        self.assertFalse(has_explicit_query_subject("Is this game released?", "SteamOS Home", False))
+        self.assertFalse(has_explicit_query_subject("How much is this on Steam?", "SteamOS Home", False))
+        self.assertFalse(has_explicit_query_subject("Is this released?", "Elden Ring", True))
+        self.assertFalse(has_explicit_query_subject("Tell me about the game on screen", "Elden Ring", True))
+        self.assertTrue(has_explicit_query_subject("What is the latest patch for Stardew Valley?", "SteamOS Home", False))
+        self.assertTrue(has_explicit_query_subject("Is Attack on Titan 3 released?", "SteamOS Home", False))
+        self.assertTrue(has_explicit_query_subject("What is the latest patch for Elden Ring?", "Elden Ring", True))
+
+        self.assertTrue(should_defer_search_for_vision("What is the latest patch for this game?", True, False, "SteamOS Home"))
+        self.assertFalse(should_defer_search_for_vision("What is the latest patch for this game?", False, True, "Stardew Valley"))
+        self.assertFalse(should_defer_search_for_vision("What is the latest patch for Stardew Valley?", True, False, "SteamOS Home"))
+
+        self.assertEqual(
+            build_subject_grounded_question("What is the latest patch for this game?", "Stardew Valley"),
+            "What is the latest patch for Stardew Valley?",
+        )
+        self.assertEqual(
+            build_subject_grounded_question("Is it released yet?", "Attack on Titan 3"),
+            "Attack on Titan 3: Is it released yet?",
+        )
 
 
 if __name__ == "__main__":

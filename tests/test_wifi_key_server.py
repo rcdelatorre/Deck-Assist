@@ -118,6 +118,41 @@ class WifiKeyServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved_calls, [("openrouter", "sk-or-v1-ValidOpenRouterKey1234")])
             await receiver.stop()
 
+    async def test_http_error_edges(self):
+        async def save_and_verify(_key: str) -> dict:
+            return {"ok": True, "key_masked": "AIza...Test"}
+
+        receiver = WifiKeyReceiver(save_and_verify, lambda: (False, ""))
+        with mock.patch("deck_assist.wifi_key_server.get_lan_ip", return_value="127.0.0.1"):
+            started = await receiver.start()
+            self.assertTrue(started["ok"])
+            base_url = started["url"].split("/?")[0]
+
+            # Unknown path returns 404
+            code, _ = await asyncio.to_thread(_http_request, f"{base_url}/does-not-exist")
+            self.assertEqual(code, 404)
+
+            # Wrong PIN on POST /save returns 403
+            bad_pin = json.dumps({"pin": "000000", "api_key": "AIzaTestKey123456789012345"}).encode("utf-8")
+            code, _ = await asyncio.to_thread(
+                _http_request, f"{base_url}/save", "POST", bad_pin, {"Content-Type": "application/json"}
+            )
+            self.assertEqual(code, 403)
+
+            # Malformed JSON returns 400 Bad Request (no longer HTTP 500)
+            code, _ = await asyncio.to_thread(
+                _http_request, f"{base_url}/save", "POST", b"{bad-json", {"Content-Type": "application/json"}
+            )
+            self.assertEqual(code, 400)
+
+            # Oversized body rejected cleanly (413 or 400)
+            huge = b"x" * 10000
+            code, _ = await asyncio.to_thread(
+                _http_request, f"{base_url}/save", "POST", huge, {"Content-Type": "application/json"}
+            )
+            self.assertIn(code, (400, 413))
+            await receiver.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
