@@ -11,6 +11,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.1.0] - 2026-12-21
+
+### Changed
+- **Modular Backend Refactor (`qa_pipeline.py`, `voice_session.py`, `stt_pipeline.py`, `provider_routing.py`, `voice_assist_runner.py`)**:
+  - Split `qa_pipeline.py` into dedicated `stt_pipeline.py` (audio preprocessing, REST STT clip retries, and voice-JSON transcript extraction) and `provider_routing.py` (Answer AI selection and bidirectional **OpenRouter ↔ Gemini** fallback routing), while preserving backward-compatible re-exports in `qa_pipeline.py`.
+  - Extracted cold-path turn execution runners (`ask_gemini`, `complete_voice_assist`, `transcribe_and_assist`, and multimodal fallback routing) from `voice_session.py` into `voice_assist_runner.py` with explicit callback/dependency injection—keeping `VoiceSessionController`, `VoiceState`, locks, `get_voice_state()`, and all existing `unittest.mock.patch` targets unchanged.
+  - Intentionally left `native_capture.py` and all Steam Deck QAM instant voice-to-UI transcription hot paths untouched for zero regression risk.
+  - Registered `provider_routing.py`, `stt_pipeline.py`, and `voice_assist_runner.py` in `pythonBackend.ts`, `deck_assist/__init__.py` (also exporting `sse_parsers`), and `README.md`, and bumped plugin/user-agent/template metadata to `1.1.0`.
+
+### Fixed
+- **Provider Fallback Observability & Narrowed Error Handling (`provider_routing.py`, `voice_session.py`, `voice_assist_runner.py`)**:
+  - Threaded `decky.logger` through Q&A turns and cold-path runners so OpenRouter ↔ Gemini fallbacks emit explicit warning logs (`[provider] <primary> failed (...); falling back to <fallback>`) and key-lookup exceptions log at debug level.
+  - Narrowed silent `except Exception:` blocks in `voice_session.py` (`transcribe_live_preview`, `push_web_live_pcm`, screen snapshot prefetch, and active-game cache prewarm) to specific exception types where appropriate with non-spammy debug logging while preserving graceful SteamOS degradation.
+
+### Tests
+- Added `tests/test_provider_routing.py` covering `qa_pipeline.py` re-exports, provider key resolution, Gemini auth-error fallback blocking, fallback warning/status callbacks, combined dual-provider errors, and `stt_pipeline.py` audio gate & transcript extraction helpers.
+- Expanded `tests/pluginExport.test.ts` assertions to verify `provider_routing.py`, `stt_pipeline.py`, `voice_assist_runner.py`, `test_provider_routing.py`, and `v1.1.0` metadata alignment.
+
+---
+
 ## [1.0.9] - 2026-12-20
 
 ### Fixed
@@ -39,6 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Template Export Parity Guard**:
   - Extracted `CHANGELOG.md` from `src/plugin/templates/githubRepo.ts` to standalone `src/plugin/source/CHANGELOG.md` (loaded via `sourceLoader.ts`) and added disk-parity, byte-for-byte content, stray-file/extension, duplicate-path, secret/local-path leak, `includeDist`/`includeRepoFiles` flag-matrix, escaped default-settings injection, release/workflow/glob-prefix alignment, and `sourceLoader` unit checks in `tests/pluginExport.test.ts`.
   - Updated `sourceLoader.ts`'s Node disk fallback walk to skip `__pycache__` directories and `.DS_Store` files before reading file contents.
+  - Locked `buildAndDownloadGithubRepoZip` to canonical `DEFAULT_PLUGIN_SETTINGS` (guarded by `tests/pluginExport.test.ts`) so live configurator slider tweaks cannot override `mic_sensitivity: 75` or `README.md` defaults in exported repo zips, and cleared `resolver._shortcuts_cache = None` in `test_steam_context.py` so cache-invalidation tests never depend on CI runner uptime (`time.monotonic()`).
 
 ---
 

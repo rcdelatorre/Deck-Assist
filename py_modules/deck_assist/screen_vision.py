@@ -139,6 +139,7 @@ def should_capture_vision(transcript: str, is_game: bool = True) -> bool:
 def _list_drm_cards() -> list:
     active_cards = []
     all_cards = []
+
     try:
         if os.path.isdir("/dev/dri"):
             for name in sorted(os.listdir("/dev/dri")):
@@ -146,6 +147,7 @@ def _list_drm_cards() -> list:
                     all_cards.append(os.path.join("/dev/dri", name))
     except OSError:
         pass
+
     try:
         if os.path.isdir("/sys/class/drm"):
             for entry in sorted(os.listdir("/sys/class/drm")):
@@ -155,29 +157,35 @@ def _list_drm_cards() -> list:
                 card_dev = os.path.join("/dev/dri", m.group(1))
                 if not os.path.exists(card_dev) or card_dev in active_cards:
                     continue
+
                 ep = os.path.join("/sys/class/drm", entry, "enabled")
                 sp = os.path.join("/sys/class/drm", entry, "status")
                 enabled_txt = ""
                 status_txt = ""
+
                 try:
                     if os.path.isfile(ep):
                         with open(ep, "r", encoding="utf-8", errors="ignore") as f:
                             enabled_txt = f.read().strip().lower()
                 except OSError:
                     pass
+
                 try:
                     if os.path.isfile(sp):
                         with open(sp, "r", encoding="utf-8", errors="ignore") as f:
                             status_txt = f.read().strip().lower()
                 except OSError:
                     pass
+
                 if enabled_txt == "enabled" or status_txt == "connected":
                     active_cards.append(card_dev)
     except OSError:
         pass
+
     for card in all_cards:
         if card not in active_cards:
             active_cards.append(card)
+
     return active_cards
 
 
@@ -220,6 +228,7 @@ def _list_x11_displays() -> list:
 def _resolve_display_env(decky_user: str = "") -> dict:
     env = resolve_audio_env(decky_user)
     rdir = env.get("XDG_RUNTIME_DIR", "")
+
     if not env.get("XAUTHORITY"):
         xauth_candidates = []
         if rdir and os.path.isdir(rdir):
@@ -230,9 +239,11 @@ def _resolve_display_env(decky_user: str = "") -> dict:
                         xauth_candidates.append(os.path.join(rdir, name))
             except OSError:
                 pass
+
         home_dir = get_deck_home_dir(decky_user)
         if home_dir:
             xauth_candidates.append(os.path.join(home_dir, ".Xauthority"))
+
         for cand in xauth_candidates:
             if cand and os.path.isfile(cand):
                 env["XAUTHORITY"] = cand
@@ -245,6 +256,7 @@ def _resolve_display_env(decky_user: str = "") -> dict:
     x11_disps = _list_x11_displays()
     if x11_disps and not env.get("DISPLAY"):
         env["DISPLAY"] = x11_disps[0]
+
     return env
 
 
@@ -272,9 +284,11 @@ def _find_pipewire_video_targets(env: dict) -> list:
                 nodes = json.loads(proc.stdout.decode("utf-8", errors="ignore"))
                 running = []
                 other = []
+
                 for obj in nodes if isinstance(nodes, list) else []:
                     if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
                         continue
+
                     info = obj.get("info") or {}
                     props = info.get("props") or {}
                     media_cls = str(props.get("media.class") or "").lower()
@@ -283,6 +297,7 @@ def _find_pipewire_video_targets(env: dict) -> list:
                     is_video = "video" in media_cls or "gamescope" in node_name.lower() or "gamescope" in app_name.lower()
                     if not is_video:
                         continue
+
                     node_id = obj.get("id")
                     state = str(info.get("state") or "").lower()
                     bucket = running if (state == "running" or "gamescope" in node_name.lower()) else other
@@ -290,10 +305,12 @@ def _find_pipewire_video_targets(env: dict) -> list:
                         bucket.append(("path", str(node_id)))
                     if node_name:
                         bucket.append(("target-object", node_name))
+
                 for prop, val in running + other:
                     _add(prop, val)
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
             pass
+
     _add("target-object", "gamescope")
     return targets[:4]
 
@@ -305,9 +322,11 @@ def _is_non_black_jpeg(jpeg_bytes: bytes, env: dict) -> bool:
         return False
     if jpeg_bytes[:2] != b"\xff\xd8":
         return False
+
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return len(jpeg_bytes) > 8500
+
     try:
         proc = subprocess.run(
             [
@@ -334,6 +353,7 @@ def _is_non_black_jpeg(jpeg_bytes: bytes, env: dict) -> bool:
             stderr=subprocess.DEVNULL,
             timeout=0.55,
         )
+
         raw = proc.stdout
         if proc.returncode == 0 and len(raw) >= 64:
             max_luma = max(raw)
@@ -344,6 +364,7 @@ def _is_non_black_jpeg(jpeg_bytes: bytes, env: dict) -> bool:
             return True
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
+
     return len(jpeg_bytes) > 8500
 
 
@@ -420,6 +441,7 @@ def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2
             try:
                 fd, tmp_jpg = tempfile.mkstemp(prefix="decky_shot_", suffix=".jpg")
                 os.close(fd)
+
                 subprocess.run(
                     [
                         gst_bin,
@@ -446,6 +468,7 @@ def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2
                     stderr=subprocess.DEVNULL,
                     timeout=0.65,
                 )
+
                 if os.path.isfile(tmp_jpg):
                     with open(tmp_jpg, "rb") as f:
                         img_bytes = f.read()
@@ -506,6 +529,7 @@ def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2
             )
             if b64:
                 return (b64, "image/jpeg")
+
         if import_bin and time.monotonic() < deadline:
             b64 = _try_cmd(
                 [import_bin, "-window", "root", "-resize", "896x560", "-quality", "72", "jpg:-"],
@@ -517,4 +541,5 @@ def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2
 
     if logger is not None:
         logger.info("Screen vision capture returned no non-black frame across DRM/PipeWire/Wayland/X11")
+
     return ("", "")

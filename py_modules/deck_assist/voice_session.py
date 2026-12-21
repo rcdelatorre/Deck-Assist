@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import binascii
 from dataclasses import dataclass
 from enum import Enum
 import time
@@ -16,27 +17,25 @@ from .audio_dsp import (
     trim_pcm_silence,
 )
 from .config_loader import get_provider_spec, normalize_provider_id
-from .gemini_client import (
-    GeminiClient,
-    TIP_RESPONSE_SCHEMA,
-    format_gemini_error,
-    is_auth_error,
-)
+from .gemini_client import GeminiClient
 from .live_gaming_apis import prewarm_active_game_cache
 from .live_ws import LiveWsPool
 from .native_capture import NativeCaptureRunner, cancel_task_safely
-from .prompting import format_provider_error
 from .qa_pipeline import (
-    escalate_search_from_existing_tip,
     prepare_audio_for_stt,
     run_multimodal_voice_qa_turn,
-    run_text_qa_turn,
     transcribe_audio_clip,
 )
 from .screen_vision import capture_screen_snapshot_sync, should_capture_vision
 from .search_grounding import should_use_web_search
 from .settings_store import ConversationHistory, SettingsStore
 from .steam_context import SteamContextResolver
+from .voice_assist_runner import (
+    execute_complete_voice_assist,
+    execute_text_assist,
+    execute_transcribe_and_assist,
+    finalize_multimodal_fallback,
+)
 
 
 class VoiceState(str, Enum):
@@ -183,6 +182,24 @@ class VoiceSessionController:
         self._voice_seq += 1
         return {"error": message, "can_retry_last": self._retry.has_retryable()}
 
+    def _log_debug(self, message: str) -> None:
+        if self._logger is not None and hasattr(self._logger, "debug"):
+            try:
+                self._logger.debug(message)
+            except Exception:
+                pass
+
+    def _clear_pending_audio(self) -> None:
+        self._pending_voice_audio_b64 = ""
+
+    def _clear_thinking_status(self) -> None:
+        self._voice_thinking_status = ""
+
+    def _record_prep_error(self, message: str) -> None:
+        self._voice_state = VoiceState.IDLE.value
+        self._voice_last_error = message
+        self._voice_seq += 1
+
     async def _prefetch_voice_screen_snapshot(self) -> None:
         try:
             b64, mime = await asyncio.to_thread(
@@ -194,8 +211,8 @@ class VoiceSessionController:
                 self._voice_screen_ts = time.monotonic()
         except asyncio.CancelledError:
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_debug(f"Screen snapshot prefetch failed: {exc}")
 
     async def _prewarm_active_game_context(self) -> None:
         try:
@@ -207,8 +224,8 @@ class VoiceSessionController:
                 await asyncio.to_thread(prewarm_active_game_cache, app_id)
         except asyncio.CancelledError:
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_debug(f"Active game cache prewarm skipped: {exc}")
 
     def _schedule_active_game_prewarm(self) -> None:
         if not bool(self._settings.data.get("search_grounding_enabled", True)):
@@ -250,6 +267,15 @@ class VoiceSessionController:
     def _update_thinking_status(self, msg: str) -> None:
         self._voice_thinking_status = msg
 
+    def _record_ask_success(self, tip_data: Dict[str, Any]) -> None:
+        self._voice_last_tip = tip_data
+        self._voice_last_error = ""
+        self._voice_seq += 1
+
+    def _record_ask_error(self, message: str) -> None:
+        self._voice_last_error = message
+        self._voice_seq += 1
+
     async def ask_gemini(
         self,
         prompt: str,
@@ -258,50 +284,25 @@ class VoiceSessionController:
         game_context_json: str = "",
     ) -> Dict[str, Any]:
         active_pid, provider_label = self._active_answer_provider_info()
-        if active_pid == "gemini" and not self._settings.get_api_key("gemini"):
-            return {"error": "Gemini Voice key not set. Open AI Setup below to add your key."}
-
-        try:
-            ctx = await asyncio.to_thread(self._steam.resolve_game_context_sync, game_title, 0, game_context_json, True)
-            vision_enabled = bool(self._settings.data.get("screen_vision_enabled", True))
-            shot_b64, shot_mime = self._consume_voice_screen_snapshot()
-            if not vision_enabled:
-                shot_b64, shot_mime = ("", "")
-            elif not shot_b64:
-                shot_b64, shot_mime = await asyncio.to_thread(
-                    capture_screen_snapshot_sync, self._decky_user, 2.4, self._logger
-                )
-
-            tip_data, _ = await run_text_qa_turn(
-                gemini=self._gemini,
-                settings_data=self._settings.data,
-                history=self._history,
-                ctx=ctx,
-                question_text=prompt,
-                scene_context=scene_context,
-                shot_b64=shot_b64,
-                shot_mime=shot_mime,
-                vision_enabled=vision_enabled,
-                allow_screen_retry=False,
-                schema=None,
-                total_budget_sec=None,
-                question_prefix="Player question",
-                openai_compat=self._openai_compat,
-                answer_provider=active_pid,
-            )
-
-            self._voice_last_tip = tip_data
-            self._voice_last_error = ""
-            self._voice_seq += 1
-            return {"ok": True, "tipData": tip_data}
-        except Exception as exc:
-            raw_err = str(exc)
-            err_msg = raw_err if "Fallback to " in raw_err else format_provider_error(raw_err, provider_label)
-            if self._logger is not None:
-                self._logger.error(f"Assistant error ({provider_label}): {exc}")
-            self._voice_last_error = err_msg
-            self._voice_seq += 1
-            return {"error": err_msg}
+        return await execute_text_assist(
+            settings=self._settings,
+            gemini=self._gemini,
+            steam=self._steam,
+            history=self._history,
+            openai_compat=self._openai_compat,
+            decky_user=self._decky_user,
+            active_pid=active_pid,
+            provider_label=provider_label,
+            prompt=prompt,
+            game_title=game_title,
+            scene_context=scene_context,
+            game_context_json=game_context_json,
+            consume_screen_fn=self._consume_voice_screen_snapshot,
+            capture_screen_fn=capture_screen_snapshot_sync,
+            on_success_fn=self._record_ask_success,
+            on_error_fn=self._record_ask_error,
+            logger=self._logger,
+        )
 
     async def _cleanup_voice_proc(self, preserve_screen: bool = False) -> None:
         self._voice_capture_epoch += 1
@@ -363,7 +364,11 @@ class VoiceSessionController:
             if cleaned and self._voice_state == VoiceState.RECORDING.value:
                 self._voice_live_transcript = cleaned
             return {"ok": True, "transcript": cleaned}
-        except Exception:
+        except (binascii.Error, ValueError, OSError) as exc:
+            self._log_debug(f"Live preview audio decode failed: {exc}")
+            return {"ok": False, "transcript": ""}
+        except Exception as exc:
+            self._log_debug(f"Live preview transcription skipped: {exc}")
             return {"ok": False, "transcript": ""}
 
     async def start_web_live_stream(self) -> Dict[str, Any]:
@@ -407,7 +412,8 @@ class VoiceSessionController:
                 "live_transcript": self._voice_live_transcript,
                 "ws_connected": self._capture.ws_live_connected,
             }
-        except Exception:
+        except (binascii.Error, ValueError) as exc:
+            self._log_debug(f"Invalid Web Audio PCM chunk skipped: {exc}")
             return {
                 "ok": False,
                 "live_transcript": self._voice_live_transcript,
@@ -641,67 +647,28 @@ class VoiceSessionController:
         record_retry_transcript: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], bool]:
         """Cold-path helper unifying provider re-routing and detectedSubject-aware search escalation."""
-        if active_pid != "gemini" and cleaned_mm:
-            if record_retry_transcript:
-                self._retry.transcript = cleaned_mm
-            tip_data_routed, needs_retry_routed = await run_text_qa_turn(
-                gemini=self._gemini,
-                settings_data=self._settings.data,
-                history=self._history,
-                ctx=ctx,
-                question_text=cleaned_mm,
-                scene_context=scene_context,
-                shot_b64=shot_b64,
-                shot_mime=shot_mime,
-                vision_enabled=vision_enabled,
-                allow_screen_retry=allow_screen_retry,
-                schema=TIP_RESPONSE_SCHEMA,
-                total_budget_sec=16.0,
-                on_status=on_status,
-                openai_compat=self._openai_compat,
-                answer_provider=active_pid,
-            )
-            if needs_retry_routed:
-                return (None, True)
-            return (tip_data_routed, False)
 
-        search_enabled = bool(self._settings.data.get("search_grounding_enabled", True))
-        detected_subject_mm = str(tip_data_mm.get("detectedSubject") or "").strip()
-        effective_is_game = bool(ctx["is_game"]) or bool(detected_subject_mm)
-        should_escalate_search = (
-            search_enabled
-            and bool(cleaned_mm)
-            and (
-                bool(tip_data_mm.get("needsWebSearch"))
-                or should_use_web_search(
-                    cleaned_mm,
-                    is_game=effective_is_game,
-                    search_enabled=True,
-                )
-            )
+        def _record_retry_tx(tx: str) -> None:
+            self._retry.transcript = tx
+
+        return await finalize_multimodal_fallback(
+            gemini=self._gemini,
+            settings_data=self._settings.data,
+            history=self._history,
+            openai_compat=self._openai_compat,
+            ctx=ctx,
+            cleaned_mm=cleaned_mm,
+            tip_data_mm=tip_data_mm,
+            scene_context=scene_context,
+            shot_b64=shot_b64,
+            shot_mime=shot_mime,
+            vision_enabled=vision_enabled,
+            allow_screen_retry=allow_screen_retry,
+            active_pid=active_pid,
+            on_status=on_status,
+            on_record_retry_transcript=_record_retry_tx if record_retry_transcript else None,
+            logger=self._logger,
         )
-        if should_escalate_search:
-            if record_retry_transcript:
-                self._retry.transcript = cleaned_mm
-            tip_data_mm = await escalate_search_from_existing_tip(
-                gemini=self._gemini,
-                settings_data=self._settings.data,
-                history=self._history,
-                ctx=ctx,
-                question_text=cleaned_mm,
-                existing_tip=tip_data_mm,
-                scene_context=scene_context,
-                shot_b64=shot_b64,
-                shot_mime=shot_mime,
-                vision_enabled=vision_enabled,
-                schema=TIP_RESPONSE_SCHEMA,
-                total_budget_sec=16.0,
-                prefer_game_news=effective_is_game,
-                on_status=on_status,
-                openai_compat=self._openai_compat,
-                answer_provider=active_pid,
-            )
-        return (tip_data_mm, False)
 
     async def complete_voice_assist(
         self,
@@ -718,113 +685,34 @@ class VoiceSessionController:
             return {"error": "Gemini Voice key not set. Open AI Setup below to add your key."}
         self._voice_state = VoiceState.THINKING.value
         active_pid, provider_label = self._active_answer_provider_info()
-        try:
-            ctx = await asyncio.to_thread(
-                self._steam.resolve_game_context_sync,
-                game_title,
-                0,
-                game_context_json,
-                not bool(game_context_json),
-            )
-            vision_enabled = bool(self._settings.data.get("screen_vision_enabled", True))
-            shot_b64, shot_mime = self._consume_voice_screen_snapshot()
-            if not vision_enabled:
-                shot_b64, shot_mime = ("", "")
-            elif force_vision and not shot_b64:
-                shot_b64, shot_mime = await asyncio.to_thread(
-                    capture_screen_snapshot_sync, self._decky_user, 1.5, self._logger
-                )
-
-            self._update_thinking_status(f"Fetching {provider_label} response...")
-            cleaned = str(transcript or "").strip().strip('"').strip("'")
-            if cleaned:
-                self._pending_voice_audio_b64 = ""
-                self._retry.transcript = cleaned
-                self._retry.is_game = bool(ctx["is_game"])
-                tip_data, needs_retry = await run_text_qa_turn(
-                    gemini=self._gemini,
-                    settings_data=self._settings.data,
-                    history=self._history,
-                    ctx=ctx,
-                    question_text=cleaned,
-                    scene_context=scene_context,
-                    shot_b64=shot_b64,
-                    shot_mime=shot_mime,
-                    vision_enabled=vision_enabled,
-                    allow_screen_retry=allow_screen_retry,
-                    schema=TIP_RESPONSE_SCHEMA,
-                    total_budget_sec=16.0,
-                    on_status=self._update_thinking_status,
-                    openai_compat=self._openai_compat,
-                    answer_provider=active_pid,
-                )
-                if needs_retry:
-                    self._voice_thinking_status = ""
-                    return {"ok": True, "needs_screen_retry": True, "transcript": cleaned}
-                self._retry.clear()
-                self._record_tip_success(tip_data, cleaned)
-                return {"ok": True, "transcript": cleaned, "tipData": tip_data}
-
-            pending_audio = self._pending_voice_audio_b64
-            pending_mime = self._pending_voice_audio_mime or "audio/wav"
-            self._pending_voice_audio_b64 = ""
-            if not pending_audio:
-                return self._record_error("No spoken question available. Please try asking again.")
-
-            self._retry.audio_b64 = pending_audio
-            self._retry.audio_mime = pending_mime
-            self._retry.is_game = bool(ctx["is_game"])
-            tip_data_mm, cleaned_mm, needs_retry = await run_multimodal_voice_qa_turn(
-                gemini=self._gemini,
-                settings_data=self._settings.data,
-                history=self._history,
-                ctx=ctx,
-                audio_b64=pending_audio,
-                audio_mime=pending_mime,
-                scene_context=scene_context,
-                shot_b64=shot_b64,
-                shot_mime=shot_mime,
-                vision_enabled=vision_enabled,
-                allow_screen_retry=allow_screen_retry,
-            )
-            if tip_data_mm is None:
-                return self._record_error(
-                    "No clear speech detected. Speak closer to the mic or raise sensitivity.",
-                    clear_retry=True,
-                )
-            if needs_retry:
-                self._retry.transcript = cleaned_mm
-                self._voice_thinking_status = ""
-                return {"ok": True, "needs_screen_retry": True, "transcript": cleaned_mm}
-
-            final_tip, needs_retry_mm = await self._finalize_multimodal_fallback(
-                ctx=ctx,
-                cleaned_mm=cleaned_mm,
-                tip_data_mm=tip_data_mm,
-                scene_context=scene_context,
-                shot_b64=shot_b64,
-                shot_mime=shot_mime,
-                vision_enabled=vision_enabled,
-                allow_screen_retry=allow_screen_retry,
-                active_pid=active_pid,
-                on_status=self._update_thinking_status,
-                record_retry_transcript=True,
-            )
-            if needs_retry_mm or final_tip is None:
-                self._voice_thinking_status = ""
-                return {"ok": True, "needs_screen_retry": True, "transcript": cleaned_mm}
-            self._retry.clear()
-            self._record_tip_success(final_tip, cleaned_mm)
-            return {"ok": True, "transcript": cleaned_mm, "tipData": final_tip}
-        except Exception as exc:
-            if self._logger is not None:
-                self._logger.error(f"Complete voice assist error ({provider_label}): {exc}")
-            raw_err = str(exc)
-            err_msg = raw_err if "Fallback to " in raw_err else format_provider_error(raw_err, provider_label)
-            return self._record_error(err_msg)
-        finally:
-            self._pending_voice_audio_b64 = ""
-            self._voice_thinking_status = ""
+        return await execute_complete_voice_assist(
+            settings=self._settings,
+            gemini=self._gemini,
+            steam=self._steam,
+            history=self._history,
+            openai_compat=self._openai_compat,
+            decky_user=self._decky_user,
+            retry_payload=self._retry,
+            pending_audio_b64=self._pending_voice_audio_b64,
+            pending_audio_mime=self._pending_voice_audio_mime,
+            active_pid=active_pid,
+            provider_label=provider_label,
+            transcript=transcript,
+            game_title=game_title,
+            scene_context=scene_context,
+            game_context_json=game_context_json,
+            force_vision=force_vision,
+            allow_screen_retry=allow_screen_retry,
+            consume_screen_fn=self._consume_voice_screen_snapshot,
+            capture_screen_fn=capture_screen_snapshot_sync,
+            multimodal_turn_fn=run_multimodal_voice_qa_turn,
+            on_status_fn=self._update_thinking_status,
+            on_clear_status_fn=self._clear_thinking_status,
+            on_clear_pending_audio_fn=self._clear_pending_audio,
+            on_tip_success_fn=self._record_tip_success,
+            on_record_error_fn=self._record_error,
+            logger=self._logger,
+        )
 
     async def retry_last_voice_assist(
         self,
@@ -920,99 +808,27 @@ class VoiceSessionController:
             return {"error": "Gemini Voice key not set. Open AI Setup below to add your key."}
         self._voice_state = VoiceState.THINKING.value
         active_pid, provider_label = self._active_answer_provider_info()
-        try:
-            audio_b64, prep_err = prepare_audio_for_stt(
-                audio_b64,
-                mime_type,
-                "",
-                self._settings.get_mic_sensitivity(),
-                gate_threshold=self._settings.get_gate_threshold(),
-                enforce_gate=True,
-            )
-            if prep_err:
-                self._voice_state = VoiceState.IDLE.value
-                self.clear_screen_snapshot()
-                self._voice_last_error = prep_err
-                self._voice_seq += 1
-                return {"error": prep_err}
-
-            ctx = await asyncio.to_thread(self._steam.resolve_game_context_sync, game_title, 0, game_context_json, True)
-            vision_enabled = bool(self._settings.data.get("screen_vision_enabled", True))
-            shot_b64, shot_mime = self._consume_voice_screen_snapshot()
-            if not vision_enabled:
-                shot_b64, shot_mime = ("", "")
-            elif not shot_b64:
-                shot_b64, shot_mime = await asyncio.to_thread(
-                    capture_screen_snapshot_sync, self._decky_user, 2.4, self._logger
-                )
-
-            transcribe_ok, cleaned, transcribe_err, auth_err = await transcribe_audio_clip(
-                self._gemini, audio_b64, mime_type, "", allow_retries=False, logger=self._logger
-            )
-            if auth_err:
-                return {"error": self._record_error(auth_err)["error"]}
-
-            if transcribe_ok:
-                if not cleaned or "[inaudible]" in cleaned.lower() or len(cleaned) < 2:
-                    return {"error": self._record_error("No clear speech detected. Speak closer to the mic or raise sensitivity.")["error"]}
-                tip_data, _ = await run_text_qa_turn(
-                    gemini=self._gemini,
-                    settings_data=self._settings.data,
-                    history=self._history,
-                    ctx=ctx,
-                    question_text=cleaned,
-                    scene_context=scene_context,
-                    shot_b64=shot_b64,
-                    shot_mime=shot_mime,
-                    vision_enabled=vision_enabled,
-                    allow_screen_retry=False,
-                    schema=TIP_RESPONSE_SCHEMA,
-                    total_budget_sec=16.0,
-                    openai_compat=self._openai_compat,
-                    answer_provider=active_pid,
-                )
-                self._record_tip_success(tip_data, cleaned)
-                return {"ok": True, "transcript": cleaned, "tipData": tip_data}
-
-            try:
-                tip_data_mm, cleaned_mm, _ = await run_multimodal_voice_qa_turn(
-                    gemini=self._gemini,
-                    settings_data=self._settings.data,
-                    history=self._history,
-                    ctx=ctx,
-                    audio_b64=audio_b64,
-                    audio_mime=mime_type,
-                    scene_context=scene_context,
-                    shot_b64=shot_b64,
-                    shot_mime=shot_mime,
-                    vision_enabled=vision_enabled,
-                    allow_screen_retry=False,
-                )
-            except Exception as exc:
-                if transcribe_err and is_auth_error(str(transcribe_err)):
-                    return {"error": self._record_error(format_gemini_error(str(transcribe_err)))["error"]}
-                raise exc
-
-            if tip_data_mm is None:
-                return {"error": self._record_error("No clear speech detected. Speak closer to the mic or raise sensitivity.")["error"]}
-
-            final_tip, _ = await self._finalize_multimodal_fallback(
-                ctx=ctx,
-                cleaned_mm=cleaned_mm,
-                tip_data_mm=tip_data_mm,
-                scene_context=scene_context,
-                shot_b64=shot_b64,
-                shot_mime=shot_mime,
-                vision_enabled=vision_enabled,
-                allow_screen_retry=False,
-                active_pid=active_pid,
-            )
-            assert final_tip is not None
-            self._record_tip_success(final_tip, cleaned_mm)
-            return {"ok": True, "transcript": cleaned_mm, "tipData": final_tip}
-        except Exception as exc:
-            if self._logger is not None:
-                self._logger.error(f"Voice assist error ({provider_label}): {exc}")
-            raw_err = str(exc)
-            err_msg = raw_err if "Fallback to " in raw_err else format_provider_error(raw_err, provider_label)
-            return {"error": self._record_error(err_msg)["error"]}
+        return await execute_transcribe_and_assist(
+            settings=self._settings,
+            gemini=self._gemini,
+            steam=self._steam,
+            history=self._history,
+            openai_compat=self._openai_compat,
+            decky_user=self._decky_user,
+            active_pid=active_pid,
+            provider_label=provider_label,
+            audio_b64=audio_b64,
+            mime_type=mime_type,
+            game_title=game_title,
+            scene_context=scene_context,
+            game_context_json=game_context_json,
+            consume_screen_fn=self._consume_voice_screen_snapshot,
+            clear_screen_fn=self.clear_screen_snapshot,
+            capture_screen_fn=capture_screen_snapshot_sync,
+            transcribe_fn=transcribe_audio_clip,
+            multimodal_turn_fn=run_multimodal_voice_qa_turn,
+            on_prep_error_fn=self._record_prep_error,
+            on_tip_success_fn=self._record_tip_success,
+            on_record_error_fn=self._record_error,
+            logger=self._logger,
+        )

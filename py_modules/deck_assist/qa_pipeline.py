@@ -1,19 +1,10 @@
-"""Voice transcription, multi-provider Q&A routing with bidirectional fallback, and Stage 1/2 grounding."""
+"""Q&A turn orchestration, vision-first Stage 1/2 grounding, and multimodal voice QA."""
 
 import asyncio
-import base64
-import secrets
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from .audio_dsp import (
-    apply_mic_sensitivity_gain,
-    clean_transcript_text,
-    extract_pcm_from_audio_bytes,
-    has_speech_in_pcm,
-    pcm16_to_wav,
-)
-from .config_loader import GEMINI_CONFIG, get_provider_spec, normalize_provider_id
+from .config_loader import get_provider_spec
 from .entity_extraction import (
     build_subject_grounded_question,
     has_explicit_query_subject,
@@ -28,301 +19,47 @@ from .gemini_client import (
     VOICE_RESPONSE_SCHEMA,
     VOICE_RESPONSE_WITH_SEARCH_SCHEMA,
     build_system_instruction,
-    format_gemini_error,
-    is_auth_error,
-    is_quota_error,
-    is_transient_error,
     normalize_profile_fields,
     normalize_tip,
 )
-from .prompting import build_fallback_note, format_provider_error
+from .provider_routing import (
+    call_model_turn as _call_model_turn,
+    call_model_turn_with_fallback as _call_model_turn_with_fallback,
+    has_gemini_key as _has_gemini_key,
+    resolve_answer_provider as _resolve_answer_provider,
+    resolve_fallback_provider as _resolve_fallback_provider,
+)
 from .screen_vision import should_capture_vision
 from .search_grounding import (
-    extract_json_object,
     gather_free_live_context,
     is_search_stub_tip,
     should_use_web_search,
 )
 from .settings_store import ConversationHistory
+from .stt_pipeline import (
+    extract_transcript_from_voice_json,
+    prepare_audio_for_stt,
+    transcribe_audio_clip,
+)
+
+__all__ = [
+    "UNVERIFIED_SEARCH_NOTE",
+    "prepare_audio_for_stt",
+    "transcribe_audio_clip",
+    "extract_transcript_from_voice_json",
+    "escalate_search_from_existing_tip",
+    "run_text_qa_turn",
+    "run_multimodal_voice_qa_turn",
+    "_resolve_answer_provider",
+    "_has_gemini_key",
+    "_resolve_fallback_provider",
+    "_call_model_turn",
+    "_call_model_turn_with_fallback",
+]
 
 UNVERIFIED_SEARCH_NOTE = (
     "Live web lookup couldn't verify current data — answer may reflect older training knowledge."
 )
-
-
-def prepare_audio_for_stt(
-    audio_b64: str,
-    mime_type: str,
-    live_hint: str,
-    mic_sensitivity: int,
-    gate_threshold: int = 2,
-    enforce_gate: bool = False,
-) -> Tuple[str, str]:
-    """Validate audio speech gate and apply mic sensitivity gain boost."""
-    audio_bytes = base64.b64decode(audio_b64)
-    if mime_type == "audio/wav" and len(audio_bytes) > 46:
-        pcm_part = extract_pcm_from_audio_bytes(audio_bytes)
-        effective_gate = gate_threshold if enforce_gate else 2
-        has_speech, max_lvl, gate = has_speech_in_pcm(pcm_part, effective_gate)
-        if not has_speech and (enforce_gate or not clean_transcript_text(live_hint)):
-            if enforce_gate:
-                return (
-                    "",
-                    f"Audio stayed below your {gate}% sensitivity gate ({max_lvl}% peak). Raise Mic Sensitivity or speak closer.",
-                )
-            return (
-                "",
-                f"No microphone audio detected ({max_lvl}% peak). Check SteamOS mic input or raise Mic Sensitivity.",
-            )
-        boosted_pcm = apply_mic_sensitivity_gain(pcm_part, mic_sensitivity)
-        if boosted_pcm is not pcm_part:
-            audio_b64 = base64.b64encode(pcm16_to_wav(boosted_pcm, 16000)).decode("ascii")
-    return (audio_b64, "")
-
-
-async def transcribe_audio_clip(
-    gemini: GeminiClient,
-    audio_b64: str,
-    mime_type: str,
-    live_hint: str = "",
-    allow_retries: bool = True,
-    logger: Any = None,
-) -> Tuple[bool, str, Optional[Exception], Optional[str]]:
-    """Run Gemini STT transcription with live-hint polish timeout, retries, and secondary model fallback."""
-    audio_part = {"inlineData": {"mimeType": mime_type, "data": audio_b64}}
-    clean_hint = clean_transcript_text(live_hint)
-    models = tuple(GeminiClient.TRANSCRIBE_REST_MODELS)
-    primary_stt = models[0]
-    cleaned = ""
-    transcribe_err: Optional[Exception] = None
-    stt_prompt = {
-        "text": 'Transcribe this spoken audio verbatim. Output only the spoken words, or "[inaudible]" if silent or non-speech.'
-    }
-
-    if allow_retries:
-        stt_delays: Tuple[float, ...] = (0.0,) if len(clean_hint) >= 2 else (0.0, 0.25, 0.65)
-        stt_timeout = float(GEMINI_CONFIG["timeouts"]["sttPolishCapSec"]) if len(clean_hint) >= 2 else 6.5
-    else:
-        stt_delays = (0.0,)
-        stt_timeout = 9.0
-
-    if not gemini.is_model_on_cooldown(primary_stt):
-        for attempt, delay_sec in enumerate(stt_delays):
-            if attempt > 0:
-                await asyncio.sleep(delay_sec + (secrets.randbelow(120) / 1000.0))
-            try:
-                t_raw = await asyncio.to_thread(
-                    gemini.call_single_model_once,
-                    primary_stt,
-                    [audio_part, stt_prompt],
-                    "",
-                    False,
-                    None,
-                    stt_timeout,
-                )
-                gemini.clear_model_cooldown(primary_stt)
-                cleaned = str(t_raw or "").strip().strip('"').strip("'")
-                return (True, cleaned, None, None)
-            except Exception as exc:
-                transcribe_err = exc
-                msg = str(exc)
-                if is_auth_error(msg):
-                    return (False, "", exc, format_gemini_error(msg))
-                gemini.mark_model_cooldown(primary_stt, msg)
-                if logger is not None:
-                    if allow_retries:
-                        logger.warning(f"{primary_stt} attempt {attempt + 1} failed ({msg})")
-                    else:
-                        logger.warning(f"{primary_stt} failed ({msg}), trying fallback STT")
-                if not allow_retries or is_quota_error(msg) or not is_transient_error(msg):
-                    break
-
-    # Mirror Web Preview fallback across remaining REST transcribe models when no live hint exists
-    if not clean_hint or not allow_retries:
-        for fallback_model in models[1:]:
-            if gemini.is_model_on_cooldown(fallback_model):
-                continue
-            try:
-                t_raw = await asyncio.to_thread(
-                    gemini.call_single_model_once,
-                    fallback_model,
-                    [audio_part, stt_prompt],
-                    "",
-                    False,
-                    None,
-                    5.5,
-                )
-                gemini.clear_model_cooldown(fallback_model)
-                cleaned = str(t_raw or "").strip().strip('"').strip("'")
-                return (True, cleaned, None, None)
-            except Exception as exc:
-                transcribe_err = exc
-                msg = str(exc)
-                if is_auth_error(msg):
-                    return (False, "", exc, format_gemini_error(msg))
-                gemini.mark_model_cooldown(fallback_model, msg)
-                if logger is not None:
-                    logger.warning(f"Fallback STT {fallback_model} failed ({msg})")
-
-    return (False, cleaned, transcribe_err, None)
-
-
-def extract_transcript_from_voice_json(raw: str) -> str:
-    parsed = extract_json_object(raw)
-    if isinstance(parsed, dict):
-        return str(parsed.get("transcript") or "").strip().strip('"').strip("'")
-    return ""
-
-
-def _resolve_answer_provider(
-    settings_data: Dict[str, Any],
-    openai_compat: Optional[Any],
-    explicit_provider: Optional[str] = None,
-) -> str:
-    pid = normalize_provider_id(
-        explicit_provider or settings_data.get("active_answer_provider", "gemini")
-    )
-    if pid != "gemini" and openai_compat is not None:
-        has_key_fn = getattr(openai_compat, "has_key", None)
-        if callable(has_key_fn) and has_key_fn(pid):
-            return pid
-    return "gemini"
-
-
-def _has_gemini_key(gemini: Any) -> bool:
-    get_key_fn = getattr(gemini, "_get_api_key", None)
-    if callable(get_key_fn):
-        try:
-            return bool(str(get_key_fn() or "").strip())
-        except Exception:
-            return False
-    return gemini is not None
-
-
-def _resolve_fallback_provider(
-    primary_provider: str,
-    gemini: Any,
-    openai_compat: Optional[Any],
-    err_msg: str,
-) -> Optional[str]:
-    if primary_provider == "openrouter":
-        return "gemini" if _has_gemini_key(gemini) else None
-    if primary_provider == "gemini":
-        if is_auth_error(err_msg):
-            return None
-        if openai_compat is not None:
-            has_key_fn = getattr(openai_compat, "has_key", None)
-            if callable(has_key_fn) and has_key_fn("openrouter"):
-                return "openrouter"
-    return None
-
-
-async def _call_model_turn(
-    gemini: Any,
-    parts: list,
-    sys_instr: str,
-    json_mode: bool,
-    schema: Optional[Dict[str, Any]],
-    total_budget_sec: Optional[float],
-    openai_compat: Optional[Any] = None,
-    answer_provider: str = "gemini",
-    include_search_field: bool = False,
-) -> Tuple[str, Dict[str, Any]]:
-    if answer_provider != "gemini" and openai_compat is not None:
-        raw = await asyncio.to_thread(
-            openai_compat.call_answer_sync,
-            answer_provider,
-            parts,
-            sys_instr,
-            include_search_field,
-            float(total_budget_sec or 14.0),
-        )
-        return (raw, {"provider": answer_provider})
-    with_meta = getattr(gemini, "call_model_with_meta_sync", None)
-    if callable(with_meta):
-        return await asyncio.to_thread(
-            with_meta,
-            parts,
-            sys_instr,
-            json_mode,
-            GeminiClient.DEFAULT_MODELS,
-            schema,
-            total_budget_sec,
-        )
-    raw = await asyncio.to_thread(
-        gemini.call_model_sync,
-        parts,
-        sys_instr,
-        json_mode,
-        GeminiClient.DEFAULT_MODELS,
-        schema,
-        total_budget_sec,
-    )
-    return (raw, {"provider": "gemini"})
-
-
-async def _call_model_turn_with_fallback(
-    gemini: Any,
-    parts: list,
-    sys_instr: str,
-    json_mode: bool,
-    schema: Optional[Dict[str, Any]],
-    total_budget_sec: Optional[float],
-    openai_compat: Optional[Any] = None,
-    answer_provider: str = "gemini",
-    include_search_field: bool = False,
-    on_status: Optional[Callable[[str], None]] = None,
-) -> Tuple[str, Dict[str, Any]]:
-    primary_label = str(get_provider_spec(answer_provider).get("shortLabel") or answer_provider)
-
-    try:
-        raw, meta = await _call_model_turn(
-            gemini,
-            parts,
-            sys_instr,
-            json_mode,
-            schema,
-            total_budget_sec,
-            openai_compat=openai_compat,
-            answer_provider=answer_provider,
-            include_search_field=include_search_field,
-        )
-        resolved_meta = dict(meta or {})
-        resolved_meta["provider"] = answer_provider
-        resolved_meta["provider_label"] = primary_label
-        resolved_meta["fallback_note"] = ""
-        return (raw, resolved_meta)
-    except Exception as primary_exc:
-        primary_msg = str(primary_exc)
-        fallback_pid = _resolve_fallback_provider(answer_provider, gemini, openai_compat, primary_msg)
-        if not fallback_pid:
-            raise
-
-        fallback_label = str(get_provider_spec(fallback_pid).get("shortLabel") or fallback_pid)
-        if on_status is not None:
-            on_status(f"{primary_label} unavailable — falling back to {fallback_label}...")
-
-        try:
-            raw_fb, meta_fb = await _call_model_turn(
-                gemini,
-                parts,
-                sys_instr,
-                json_mode,
-                schema,
-                total_budget_sec,
-                openai_compat=openai_compat,
-                answer_provider=fallback_pid,
-                include_search_field=include_search_field,
-            )
-            resolved_meta = dict(meta_fb or {})
-            resolved_meta["provider"] = fallback_pid
-            resolved_meta["provider_label"] = fallback_label
-            resolved_meta["fallback_note"] = build_fallback_note(answer_provider, fallback_pid, primary_msg)
-            return (raw_fb, resolved_meta)
-        except Exception as fallback_exc:
-            p_err = format_provider_error(primary_msg, primary_label)
-            f_err = format_provider_error(str(fallback_exc), fallback_label)
-            raise RuntimeError(f"{p_err} Fallback to {fallback_label} also failed: {f_err}") from fallback_exc
 
 
 async def _fetch_live_context_for_turn(
@@ -378,6 +115,7 @@ class _TextPassContext:
     openai_compat: Optional[Any] = None
     answer_provider: Optional[str] = None
     on_status: Optional[Callable[[str], None]] = None
+    logger: Any = None
 
 
 async def _run_text_pass(
@@ -451,6 +189,7 @@ async def _run_text_pass(
         pass_ctx.openai_compat,
         pass_ctx.answer_provider,
     )
+
     if pass_ctx.on_status is not None:
         provider_label = str(get_provider_spec(resolved_provider).get("shortLabel") or resolved_provider)
         pass_ctx.on_status(f"Fetching {provider_label} response...")
@@ -466,7 +205,9 @@ async def _run_text_pass(
         answer_provider=resolved_provider,
         include_search_field=bool(allow_retry_flag),
         on_status=pass_ctx.on_status,
+        logger=pass_ctx.logger,
     )
+
     return normalize_tip(
         raw_out,
         resolved_title,
@@ -502,6 +243,7 @@ async def escalate_search_from_existing_tip(
     record_history: bool = True,
     openai_compat: Optional[Any] = None,
     answer_provider: Optional[str] = None,
+    logger: Any = None,
 ) -> Dict[str, Any]:
     """Escalate an already-generated tip through free live APIs, disclosing cleanly if lookup fails."""
     pass_ctx = _TextPassContext(
@@ -520,7 +262,9 @@ async def escalate_search_from_existing_tip(
         openai_compat=openai_compat,
         answer_provider=answer_provider,
         on_status=on_status,
+        logger=logger,
     )
+
     return await _escalate_search_with_ctx(
         pass_ctx,
         existing_tip,
@@ -598,6 +342,7 @@ async def run_text_qa_turn(
     on_status: Optional[Callable[[str], None]] = None,
     openai_compat: Optional[Any] = None,
     answer_provider: Optional[str] = None,
+    logger: Any = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Execute text-based Q&A against selected Answer AI provider with vision gating and Search grounding."""
     resolved_title = ctx["title"]
@@ -643,6 +388,7 @@ async def run_text_qa_turn(
         openai_compat=openai_compat,
         answer_provider=answer_provider,
         on_status=on_status,
+        logger=logger,
     )
 
     if stage_a_search:
@@ -653,6 +399,7 @@ async def run_text_qa_turn(
             on_status=on_status,
         )
         has_live = bool(str(live_ctx.get("contextBlock") or "").strip())
+
         tip_data = await _run_text_pass(
             pass_ctx,
             can_retry_screen=can_retry_screen,
@@ -668,6 +415,7 @@ async def run_text_qa_turn(
         )
         if can_retry_screen and tip_data.get("needsScreen"):
             return (tip_data, True)
+
         detected_subject = sanitize_detected_subject(tip_data.get("detectedSubject", ""))
         should_escalate = can_retry_search and (
             bool(tip_data.get("needsWebSearch"))
@@ -677,6 +425,7 @@ async def run_text_qa_turn(
                 and (bool(detected_subject) or is_game)
             )
         )
+
         if should_escalate:
             tip_data = await _escalate_search_with_ctx(
                 pass_ctx,
@@ -691,6 +440,7 @@ async def run_text_qa_turn(
 
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, True)
+
     history.record(resolved_title, question_text, tip_data["tip"], tip_data["contextScope"])
     return (tip_data, False)
 
@@ -757,6 +507,7 @@ async def run_multimodal_voice_qa_turn(
         else [audio_part, {"text": voice_prompt}]
     )
     voice_schema = VOICE_RESPONSE_WITH_SEARCH_SCHEMA if can_retry_search else VOICE_RESPONSE_SCHEMA
+
     raw, _meta = await _call_model_turn(
         gemini,
         voice_parts,
@@ -765,6 +516,7 @@ async def run_multimodal_voice_qa_turn(
         voice_schema,
         total_budget_sec,
     )
+
     cleaned_mm = extract_transcript_from_voice_json(raw)
     if not cleaned_mm or "[inaudible]" in cleaned_mm.lower() or len(cleaned_mm) < 2:
         return (None, "", False)
@@ -777,12 +529,15 @@ async def run_multimodal_voice_qa_turn(
         provider_id="gemini",
         provider_label="Gemini",
     )
+
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, cleaned_mm, True)
+
     will_escalate_search = can_retry_search and (
         bool(tip_data.get("needsWebSearch"))
         or should_use_web_search(cleaned_mm, is_game=is_game, search_enabled=True)
     )
     if not will_escalate_search:
         history.record(resolved_title, cleaned_mm, tip_data["tip"], tip_data["contextScope"])
+
     return (tip_data, cleaned_mm, False)

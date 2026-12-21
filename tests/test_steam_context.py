@@ -138,7 +138,7 @@ class SteamContextTests(unittest.TestCase):
                 self.assertFalse(ctx["is_game"])
                 self.assertEqual(ctx["title"], "SteamOS Home")
 
-                # Force cache refresh and simulate unreadable shortcuts.vdf -> logs via injected logger
+                # Force cache refresh (uptime-independent) and simulate unreadable shortcuts.vdf -> logs via injected logger
                 resolver._shortcuts_cache = None
                 resolver._shortcuts_cache_ts = 0.0
                 with mock.patch("builtins.open", side_effect=OSError("permission denied")):

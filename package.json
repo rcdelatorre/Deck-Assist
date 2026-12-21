@@ -1,6 +1,6 @@
 {
   "name": "deck-assist",
-  "version": "1.0.9",
+  "version": "1.1.0",
   "description": "Voice-first AI gaming assistant plugin for Steam Deck Decky Loader",
   "author": "rcdelatorre",
   "license": "Apache-2.0",

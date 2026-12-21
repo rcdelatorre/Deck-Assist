@@ -17,11 +17,11 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "voice_activation_mode": "push_to_talk",
     "screen_vision_enabled": True,
     "search_grounding_enabled": True,
-    "active_answer_provider": "openrouter",
+    "active_answer_provider": "gemini",
     "last_focused_id": "",
     "account_profile": {
         "gamer_tag": "DeckPlayer",
-        "spoiler_policy": "full",
+        "spoiler_policy": "balanced",
         "assistant_style": "concise",
         "custom_context": "Playing on Steam Deck OLED (60fps target, gyro aim enabled).",
     },

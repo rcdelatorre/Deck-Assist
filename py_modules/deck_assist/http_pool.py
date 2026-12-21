@@ -465,7 +465,7 @@ class PooledHttpsTransport:
             "Accept": "text/event-stream, application/json" if expect_sse else "application/json",
             "Connection": "keep-alive",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "DeckAssist/1.0.9",
+            "User-Agent": "DeckAssist/1.1.0",
         }
         if extra_headers:
             for k, v in extra_headers.items():
