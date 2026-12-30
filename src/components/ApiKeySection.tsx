@@ -74,7 +74,7 @@ function QrReceiverCard({
           )}
 
           <div style={{ width: "100%" }}>
-            <div style={{ fontSize: 10.5, color: "#94A3B8", marginBottom: 5 }}>
+            <div style={{ fontSize: 11, color: "#94A3B8", marginBottom: 5 }}>
               Or open this URL in your phone/PC browser:
             </div>
             <div
@@ -85,7 +85,7 @@ function QrReceiverCard({
                 borderRadius: 6,
                 padding: "8px 10px",
                 fontFamily: "monospace",
-                fontSize: 10.5,
+                fontSize: 11,
                 color: "#F8FAFC",
                 wordBreak: "break-all",
               }}
@@ -94,7 +94,7 @@ function QrReceiverCard({
             </div>
           </div>
 
-          <div style={{ fontSize: 10, color: "#94A3B8" }}>
+          <div style={{ fontSize: 11, color: "#94A3B8" }}>
             Auto-closes after saving (5m timeout)
           </div>
         </div>
@@ -245,7 +245,7 @@ export function ApiKeySection({
                     style={{
                       marginTop: 2,
                       paddingLeft: 12,
-                      fontSize: 9.5,
+                      fontSize: 11,
                       lineHeight: 1.25,
                       color: isSelected ? "#7DD3FC" : "#94A3B8",
                       whiteSpace: "nowrap",
@@ -260,7 +260,7 @@ export function ApiKeySection({
             })}
           </Focusable>
 
-          <div style={{ marginTop: 6, paddingLeft: 2, fontSize: 10, color: "#94A3B8", lineHeight: 1.35 }}>
+          <div style={{ marginTop: 6, paddingLeft: 2, fontSize: 11, color: "#94A3B8", lineHeight: 1.35 }}>
             {activeSpec.modelDisplay} · {activeSpec.freeTierNote}
           </div>
         </div>

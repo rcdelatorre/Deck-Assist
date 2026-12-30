@@ -42,7 +42,7 @@ function RecordingView({ micLevel, gateThreshold, speechDetected, liveTranscript
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          fontSize: 10.5,
+          fontSize: 11,
         }}
       >
         <span
@@ -98,6 +98,8 @@ function RecordingView({ micLevel, gateThreshold, speechDetected, liveTranscript
       </div>
 
       <div
+        aria-live="polite"
+        aria-atomic="false"
         style={{
           background: "#070B12",
           border: "1px solid rgba(56, 189, 248, 0.32)",
@@ -141,7 +143,7 @@ function ThinkingView({ pendingTranscript, thinkingStatus, activeProviderLabel }
           <span style={{ color: "#94A3B8" }}>You asked: </span>“{pendingTranscript}”
         </div>
       )}
-      <div style={{ fontSize: 12, lineHeight: 1.5, color: "#FDE68A" }}>
+      <div aria-live="polite" style={{ fontSize: 12, lineHeight: 1.5, color: "#FDE68A" }}>
         {thinkingStatus ||
           (pendingTranscript ? `Fetching ${activeProviderLabel} response...` : "Transcribing audio...")}
       </div>
@@ -175,7 +177,7 @@ function TipContentView({ tip }: { tip: TipData }) {
             border: "1px solid rgba(251, 191, 36, 0.40)",
             borderRadius: 7,
             padding: "6px 9px",
-            fontSize: 10.5,
+            fontSize: 11,
             fontWeight: 500,
             lineHeight: 1.4,
             color: "#FDE68A",
@@ -225,7 +227,7 @@ function TipContentView({ tip }: { tip: TipData }) {
       </div>
 
       {Array.isArray(tip.searchSources) && tip.searchSources.length > 0 && (
-        <div style={{ fontSize: 10, lineHeight: 1.4, color: "#94A3B8" }}>
+        <div style={{ fontSize: 11, lineHeight: 1.4, color: "#94A3B8" }}>
           Sources: {tip.searchSources.join(" · ")}
         </div>
       )}
@@ -233,7 +235,7 @@ function TipContentView({ tip }: { tip: TipData }) {
       {tip.searchNote && (
         <div
           style={{
-            fontSize: 10,
+            fontSize: 11,
             lineHeight: 1.4,
             color: "#FCD34D",
             background: "rgba(120, 53, 15, 0.25)",
@@ -401,9 +403,9 @@ export function ResponseCard({
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
           {voiceState === "recording" && voiceBackend ? (
-            <span style={{ fontSize: 10, color: "#7DD3FC" }}>{voiceBackend}</span>
+            <span style={{ fontSize: 11, color: "#7DD3FC" }}>{voiceBackend}</span>
           ) : responseTip?.category ? (
-            <span style={{ fontSize: 10, color: "#94A3B8" }}>{responseTip.category}</span>
+            <span style={{ fontSize: 11, color: "#94A3B8" }}>{responseTip.category}</span>
           ) : null}
         </div>
       </div>
@@ -413,11 +415,14 @@ export function ResponseCard({
           padding: "6px 12px",
           background: "#0B111C",
           borderBottom: "1px solid rgba(148, 163, 184, 0.10)",
-          fontSize: 10.5,
+          fontSize: 11,
+          lineHeight: 1.35,
           color: "#94A3B8",
+          overflowWrap: "anywhere",
+          display: "-webkit-box",
+          WebkitLineClamp: 2,
+          WebkitBoxOrient: "vertical",
           overflow: "hidden",
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
         }}
       >
         {contextBannerText}
@@ -426,6 +431,7 @@ export function ResponseCard({
       <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: 10 }}>
         {responseError && (
           <div
+            role="alert"
             style={{
               background: "rgba(136, 19, 55, 0.35)",
               border: "1px solid rgba(251, 113, 133, 0.35)",

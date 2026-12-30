@@ -11,6 +11,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.1.1] - 2026-12-30
+
+### Security
+- **Strict Settings Allowlist & Permissions (`settings_store.py`)**:
+  - Switched `apply_update()` to explicit `WRITABLE_SETTING_KEYS` / `WRITABLE_PROFILE_KEYS` allowlists so `save_settings` can no longer write raw `gemini_api_key`, `provider_keys`, or unknown fields.
+  - Guarded `SettingsStore` and `ConversationHistory` operations with locks, replaced `json.loads(json.dumps(...))` copies with `copy.deepcopy`, and enforced `0700` dir / `0600` file permissions on load and save with warning logs on failure.
+- **LAN Wi-Fi Key Setup Hardening (`wifi_key_server.py`, `provider_config.json`)**:
+  - Moved setup PIN from URL query string (`/?pin=...`) to URL fragment (`/#pin=...`) with `history.replaceState` cleanup and a manual 6-digit PIN input fallback.
+  - Added per-response CSP nonces, `Referrer-Policy: no-referrer`, `Host` and `Origin` header validation, JSON-only `POST /save` (`415`), `400` on malformed `Content-Length`, concurrent connection capping (`8`), `asyncio.CancelledError`-safe shutdown, and config-driven `apiEnableUrl` / `apiEnableLabel`.
+- **Express & Bundler Hardening (`server.ts`, `server/security.ts`, `server/pluginBundler.ts`)**:
+  - Scoped the `15mb` JSON body limit strictly to audio upload routes (`1mb` for `/api/plugin/bundle`, `100kb` default elsewhere).
+  - Updated `getClientIp()` to rely on Express's resolved `req.ip` (`trust proxy: 1`) instead of raw `X-Forwarded-For` first hops.
+  - Added a bare-import rejection catch-all inside the `decky-vfs` esbuild plugin while preserving `react/jsx-runtime` support.
+
+### Changed
+- Added public `get_active_pcm_path()` and `is_recording()` helpers on `VoiceSessionController` for `main.py`.
+- Split `wifi_key_server._handle_http()` into cohesive helpers (`_parse_http_head`, `_render_setup_page`, `_handle_get_setup`, `_handle_post_save`) and replaced `inspect.signature` reflection with explicit callable contracts.
+- Narrowed broad exception handlers in `audio_dsp.py`, `config_loader.py` (with warning logs), and `live_ws.py` (replacing `except BaseException` with `asyncio.CancelledError`).
+- Replaced all `any` casts in `steamClient.ts` with typed Steam global interfaces and documented intentional optional-store catches.
+- Extracted pure PCM/WAV audio helpers from `src/hooks/useAudioSensitivity.ts` into `src/utils/pcmAudio.ts`.
+- Upgraded `public_http.py` `TtlCache` to LRU eviction (`OrderedDict`), explicitly rejected URL userinfo (`username`/`password`), and synced `DeckAssist/1.1.1` User-Agents across Python and TypeScript clients.
+
+### UI/UX & Accessibility
+- Raised Deck QAM micro-copy floor from `9.5px`/`10px` to `11px` across `ResponseCard.tsx`, `ApiKeySection.tsx`, and `.da-context-card`.
+- Added `aria-live="polite"` on live transcript and thinking status regions, `role="alert"` on response error banners, 2-line wrapping on `contextBannerText`, and `prefers-reduced-motion` support.
+
+### Tests
+- Added `test_main.py`, `test_stt_pipeline.py`, `test_qr_encoder.py`, `tests/pluginBundler.test.ts`, and `tests/pcmAudio.test.ts`, plus assertions for `SettingsStore` allowlisting, `wifi_key_server.py` CSP/Host/Origin/415/400/503 controls, LRU & userinfo rejection, and `getClientIp()` anti-spoofing.
+
+---
+
 ## [1.1.0] - 2026-12-21
 
 ### Changed

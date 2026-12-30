@@ -65,7 +65,7 @@ const QAM_PLUGIN_CSS = `
     background: rgba(15, 23, 42, 0.72) !important;
     border: 1px solid rgba(148, 163, 184, 0.18) !important;
     color: #94A3B8 !important;
-    font-size: 9.5px !important;
+    font-size: 11px !important;
     line-height: 1.35 !important;
     white-space: normal !important;
     transition: border-color 120ms ease, box-shadow 120ms ease;
@@ -139,6 +139,14 @@ const QAM_PLUGIN_CSS = `
     border-color: #38BDF8 !important;
     box-shadow: inset 0 0 0 1px rgba(125, 211, 252, 0.55) !important;
     outline: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .da-response-card,
+    .da-context-card,
+    .da-provider-seg {
+      transition: none !important;
+    }
   }
 `;
 

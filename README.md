@@ -117,7 +117,7 @@ If you prefer copying the folder manually:
 1. Make sure your Steam Deck and your **phone or PC** are on the **same Wi-Fi network**.
 2. On your Steam Deck, open **`•••`** → **Decky** → **Deck Assist**.
 3. Under **AI Setup** (with **Gemini** selected), press **A** on **Wi-Fi Key Setup (QR)**.
-   - A QR code and a local Wi-Fi link (e.g., `http://192.168.1.42:54321/?pin=123456&provider=gemini`) will appear.
+   - A QR code and a local Wi-Fi link (e.g., `http://192.168.1.42:54321/#pin=123456`) will appear.
 4. On your **phone**:
    - Point your camera at the QR code on your Steam Deck screen and tap the link (or type the URL into your browser).
    - Tap the link on that page to open **[Google AI Studio API Keys](https://aistudio.google.com/app/apikey)** (or **[Cloud Console Credentials](https://console.cloud.google.com/projectselector2/apis/credentials)** if you already have a Google Cloud key—make sure *Generative Language API* is enabled).
