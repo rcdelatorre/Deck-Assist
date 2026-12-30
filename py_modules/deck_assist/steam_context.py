@@ -40,8 +40,9 @@ def _debug_log(logger, message: str) -> None:
     if logger is not None and hasattr(logger, "debug"):
         try:
             logger.debug(message)
-        except Exception:
-            pass
+        except (AttributeError, OSError, TypeError, ValueError):
+            # Ignore failing optional logger implementations.
+            return
 
 
 def get_deck_home_dir(decky_user: str = "") -> str:
@@ -479,6 +480,31 @@ class SteamContextResolver:
 
         return perf
 
+    def _resolve_active_title_sync(self, clean_title: str, aid: int) -> tuple:
+        det_title, det_aid, proc_proton = ("", 0, "")
+        if is_non_game_title(clean_title) and aid <= 0:
+            det_title, det_aid, proc_proton = self.detect_running_steam_game_sync()
+        resolved_title = ""
+        resolved_aid = aid or det_aid
+        source = "none"
+        is_game = False
+
+        if not is_non_game_title(clean_title):
+            resolved_title, is_game, source = (clean_title, True, "steam_ui")
+        elif aid > 0:
+            acf_name = self.lookup_steam_appid_name(aid)
+            if acf_name:
+                resolved_title, is_game, source = (acf_name, True, "steam_acf")
+            else:
+                sc_name, sc_aid = self.read_non_steam_shortcut_sync(aid, "")
+                if sc_name:
+                    resolved_title, resolved_aid, is_game, source = (sc_name, sc_aid or aid, True, "shortcut_vdf")
+        if not resolved_title and det_title:
+            resolved_title, resolved_aid, is_game, source = (det_title, det_aid or aid, True, "proc")
+        if not resolved_title:
+            resolved_title, resolved_aid, is_game = ("SteamOS Home", 0, False)
+        return (resolved_title, resolved_aid, is_game, source, proc_proton)
+
     def resolve_game_context_sync(
         self,
         frontend_title: str = "",
@@ -503,40 +529,7 @@ class SteamContextResolver:
         ):
             return self._last_game_context
 
-        det_title, det_aid, proc_proton = ("", 0, "")
-        if is_non_game_title(clean_title) and aid <= 0:
-            det_title, det_aid, proc_proton = self.detect_running_steam_game_sync()
-        resolved_title = ""
-        resolved_aid = aid or det_aid
-        source = "none"
-        is_game = False
-
-        if not is_non_game_title(clean_title):
-            resolved_title = clean_title
-            is_game = True
-            source = "steam_ui"
-        elif aid > 0:
-            acf_name = self.lookup_steam_appid_name(aid)
-            if acf_name:
-                resolved_title = acf_name
-                is_game = True
-                source = "steam_acf"
-            else:
-                sc_name, sc_aid = self.read_non_steam_shortcut_sync(aid, "")
-                if sc_name:
-                    resolved_title = sc_name
-                    resolved_aid = sc_aid or aid
-                    is_game = True
-                    source = "shortcut_vdf"
-        if not resolved_title and det_title:
-            resolved_title = det_title
-            resolved_aid = det_aid or aid
-            is_game = True
-            source = "proc"
-        if not resolved_title:
-            resolved_title = "SteamOS Home"
-            resolved_aid = 0
-            is_game = False
+        resolved_title, resolved_aid, is_game, source, proc_proton = self._resolve_active_title_sync(clean_title, aid)
 
         proton_ver = str(meta.get("protonVersion") or "").strip()
         if is_game and not proton_ver:
@@ -546,8 +539,6 @@ class SteamContextResolver:
 
         hw_perf = self.read_steamos_hardware_telemetry_sync()
         fe_perf = meta.get("performance") if isinstance(meta.get("performance"), dict) else {}
-        merged_perf = {**hw_perf, **fe_perf}
-
         ctx = {
             "title": resolved_title,
             "gameTitle": resolved_title,
@@ -567,7 +558,7 @@ class SteamContextResolver:
             "protonVersion": proton_ver[:48],
             "controllerLayout": str(meta.get("controllerLayout") or "").strip()[:100],
             "cloudStatus": str(meta.get("cloudStatus") or "").strip()[:40],
-            "performance": merged_perf,
+            "performance": {**hw_perf, **fe_perf},
         }
         self._last_game_context = ctx
         self._last_game_context_key = cache_key

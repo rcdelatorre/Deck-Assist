@@ -11,6 +11,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.1.2] - 2026-12-30
+
+### Security & Hardening
+- Retired legacy dual `gemini_api_key` mirroring in `settings_store.py` (one-time migration on load into `provider_keys["gemini"]` as the single source of truth).
+- Added explicit plain-HTTP trusted local Wi-Fi notice to the QR receiver card in `ApiKeySection.tsx` and README.
+- Called `clear_public_http_pools()` inside `Plugin._unload()` to close pooled public API sockets on shutdown.
+- Tracked and cancelled timed-out worker futures in `public_http.collect_futures_with_deadline()` with `get_timed_out_futures_count()` and debug logging.
+- Narrowed remaining silent `except Exception:` handlers in `provider_routing.py`, `wifi_key_server.py`, `settings_store.py`, `gemini_client.py`, `voice_session.py`, `http_pool.py`, `screen_vision.py`, and `steam_context.py`, replaced `except BaseException: pass` in `native_capture.py` with `asyncio.CancelledError`-safe teardown, and replaced all 19 empty TypeScript `catch {}` blocks with explicit error handling or rationale comments.
+- Guarded GitHub Actions Python test runs with `env -u GEMINI_API_KEY -u OPENROUTER_API_KEY` to mirror clean CI environments.
+
+### Changed & Refactored
+- Stopped auto-switching `active_answer_provider` in `main.py:save_and_verify_provider_key()` when saving an OpenRouter key (removing the unlocked direct `self._store.data` write); users now explicitly click the provider toggle to switch.
+- Decomposed `native_capture.py` (`_live_ws_stream`, `live_transcribe_loop`, `spawn_native_recorder`) into `_handle_ws_message`, `_send_pcm_slices`, `_pump_pipe_to_ws`, `_pump_file_to_ws`, `_run_rest_fallback_loop`, `_build_recorder_candidates`, and `_probe_recorder_backend` while keeping the same task structure, locks, and buffer caps.
+- Decomposed `http_pool.py` by extracting shared `_read_sse_stream()`, `_is_immediate_drop()`, `_execute_keepalive_post()`, and `_parse_openai_json_body()` helpers across Gemini and OpenAI-compatible requests.
+- Decomposed `qr_encoder.py:encode_qr_rows()` into pure codeword, function matrix, bit-placement, and mask-selection helpers.
+- Decomposed `screen_vision.py` into `_capture_tier_kmsgrab`, `_capture_tier_pipewire`, `_capture_tier_wayland`, and `_capture_tier_x11` and hoisted phrase/token constants out of `should_capture_vision()`.
+- Decomposed remaining ≥80-line Python functions in `gemini_client.py` (`_submit_model_call`, `_finish_race_error`), `steam_context.py` (`_resolve_active_title_sync`), `stt_pipeline.py` (`_run_stt_model_attempt`), `live_gaming_apis.py` (`_fetch_merged_news_items`, `_select_news_items`, `_format_news_block`), `wifi_key_server.py` (`_SETUP_CSS`, `_SETUP_SCRIPT`, `_build_setup_steps`, `_read_save_payload`), `qa_pipeline.py` (`_build_text_pass_request`, `_plan_search_gating`, `_build_multimodal_voice_request`), and `voice_assist_runner.py` (`_format_runner_error`, `_resolve_turn_context_and_shot`, `_complete_from_audio`, `_transcribe_assist_multimodal`).
+- Hoisted repeated inline style objects in `ResponseCard.tsx` and `ApiKeySection.tsx` into module-level `STYLES` records with identical rendering.
+- Extracted voice-assist and transcription routes from `server/geminiService.ts` into `server/geminiVoiceHandlers.ts`.
+- Synced `DeckAssist/1.1.2` User-Agent headers across Python and TypeScript clients and updated README test list parity.
+
+### UI/UX
+- Added an inline recovery hint in `VoiceControlSection.tsx` when `responseError` is displayed and `canRetryLastVoice` is false.
+
+### Tests
+- Added Python backend suites: `test_live_ws.py`, `test_prompting.py`, `test_http_pool.py`, `test_qa_pipeline.py`, `test_voice_assist_runner.py`, and `test_native_capture.py`.
+- Added web/server/plugin suites: `tests/steamClient.test.ts`, `tests/voiceHandlers.test.ts`, `tests/geminiRunner.test.ts`, `tests/serverConfig.test.ts`, `tests/liveWsProxy.test.ts`, `tests/providerRouterEdges.test.ts`, `tests/pluginAudio.test.ts`, `tests/qamScroll.test.ts`, `tests/pluginComponents.test.ts` (including `SteamContextCard` and `PreferencesGuideModal`), `tests/pluginHooks.test.ts`, `tests/webSimulatorHooks.test.ts`, and `tests/qrCode.test.ts`.
+
+---
+
 ## [1.1.1] - 2026-12-30
 
 ### Security

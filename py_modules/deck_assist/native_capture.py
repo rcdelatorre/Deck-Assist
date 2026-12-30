@@ -8,7 +8,7 @@ import shutil
 import struct
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from .audio_dsp import (
     LivePcmGainSmoother,
@@ -28,15 +28,18 @@ from .live_ws import LiveWsPool, join_transcript_piece, ws_pack_frame, ws_read_m
 from .settings_store import SettingsStore
 
 
-async def cancel_task_safely(task: Optional[asyncio.Task]) -> None:
+async def cancel_task_safely(task: Optional[asyncio.Task], logger: Any = None) -> None:
     if task is None:
         return
     if not task.done():
         task.cancel()
     try:
         await task
-    except BaseException:
+    except asyncio.CancelledError:
         pass
+    except Exception as exc:
+        if logger is not None and hasattr(logger, "debug"):
+            logger.debug(f"Cancelled task raised during teardown: {exc}")
 
 
 class NativeCaptureRunner:
@@ -154,6 +157,180 @@ class NativeCaptureRunner:
             if self._logger is not None:
                 self._logger.warning(f"PCM pipe reader stopped: {exc}")
 
+    def _handle_ws_message(
+        self, data: bytes, committed: str, interim: str, capture_epoch: int
+    ) -> Tuple[bool, str, str]:
+        msg = json.loads(data.decode("utf-8", errors="ignore"))
+        if "error" in msg:
+            if self._logger is not None:
+                self._logger.warning(f"Live WS server error: {msg.get('error')}")
+            return (False, committed, interim)
+
+        sc = msg.get("serverContent") or {}
+        f_txt = str((sc.get("inputTranscription") or {}).get("text") or "")
+        i_txt = str((sc.get("interimInputTranscription") or {}).get("text") or "")
+
+        if not f_txt and not i_txt:
+            mt_parts = (sc.get("modelTurn") or {}).get("parts") or []
+            mt_txt = " ".join(
+                str(p.get("text") or "").strip() for p in mt_parts if isinstance(p, dict)
+            ).strip()
+            if mt_txt:
+                f_txt = mt_txt
+            elif sc.get("turnComplete") and interim.strip():
+                committed = join_transcript_piece(committed, interim.strip())
+                interim = ""
+            else:
+                return (True, committed, interim)
+
+        if f_txt:
+            committed = join_transcript_piece(committed, f_txt)
+            interim = ""
+        if i_txt:
+            interim = join_transcript_piece("", i_txt)
+
+        combined = " ".join(join_transcript_piece(committed, interim).split()).strip()
+        if combined and self._is_recording() and capture_epoch == self._get_epoch():
+            self._on_transcript(combined, capture_epoch)
+        return (True, committed, interim)
+
+    async def _send_pcm_slices(
+        self,
+        pcm_buf: bytearray,
+        min_remaining: int,
+        gain_smoother: LivePcmGainSmoother,
+        sens_now: int,
+        capture_epoch: int,
+        is_alive_fn: Callable[[], bool],
+        send_fn: Callable[[int, bytes], Awaitable[None]],
+    ) -> None:
+        while (
+            len(pcm_buf) >= min_remaining
+            and is_alive_fn()
+            and self._is_recording()
+            and capture_epoch == self._get_epoch()
+        ):
+            take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
+            raw_slice = bytes(pcm_buf[:take])
+            del pcm_buf[:take]
+            frame_pcm = gain_smoother.process(raw_slice, sens_now)
+            audio_msg = json.dumps({
+                "realtimeInput": {
+                    "audio": {
+                        "data": base64.b64encode(frame_pcm).decode("ascii"),
+                        "mimeType": "audio/pcm;rate=16000",
+                    }
+                }
+            }).encode("utf-8")
+            await send_fn(0x1, audio_msg)
+
+    async def _pump_pipe_to_ws(
+        self,
+        pcm_buf: bytearray,
+        gain_smoother: LivePcmGainSmoother,
+        capture_epoch: int,
+        is_alive_fn: Callable[[], bool],
+        send_fn: Callable[[int, bytes], Awaitable[None]],
+    ) -> None:
+        if self.ws_audio_queue is None:
+            return
+        while is_alive_fn() and self._is_recording() and capture_epoch == self._get_epoch():
+            while not self.ws_audio_queue.empty():
+                try:
+                    pcm_buf.extend(self.ws_audio_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+
+            if len(pcm_buf) < 640:
+                try:
+                    wait_sec = 0.015 if len(pcm_buf) > 0 else 0.06
+                    chunk = await asyncio.wait_for(self.ws_audio_queue.get(), timeout=wait_sec)
+                    if chunk:
+                        pcm_buf.extend(chunk)
+                except asyncio.TimeoutError:
+                    pass
+
+            if not self._is_recording() or not is_alive_fn() or capture_epoch != self._get_epoch():
+                break
+            if not pcm_buf:
+                continue
+
+            if len(pcm_buf) > 65536:
+                del pcm_buf[:-65536]
+
+            sens_now = self._settings.get_mic_sensitivity()
+            await self._send_pcm_slices(
+                pcm_buf, 1, gain_smoother, sens_now, capture_epoch, is_alive_fn, send_fn
+            )
+
+    async def _pump_file_to_ws(
+        self,
+        pcm_buf: bytearray,
+        gain_smoother: LivePcmGainSmoother,
+        capture_epoch: int,
+        is_alive_fn: Callable[[], bool],
+        send_fn: Callable[[int, bytes], Awaitable[None]],
+    ) -> None:
+        read_offset = 0
+        while is_alive_fn() and self._is_recording() and capture_epoch == self._get_epoch() and self.pcm_path:
+            await asyncio.sleep(0.02)
+            if not self._is_recording() or capture_epoch != self._get_epoch() or not self.pcm_path:
+                break
+
+            chunk, read_offset = await asyncio.to_thread(read_pcm_slice_sync, self.pcm_path, read_offset)
+            if not chunk:
+                continue
+            pcm_buf.extend(chunk)
+            if len(pcm_buf) > 65536:
+                del pcm_buf[:-65536]
+
+            level, has_speech = compute_pcm_level_and_speech(
+                bytes(pcm_buf[-1600:]), self._settings.get_gate_threshold()
+            )
+            self._on_level(level, has_speech)
+            sens_now = self._settings.get_mic_sensitivity()
+            await self._send_pcm_slices(
+                pcm_buf, 640, gain_smoother, sens_now, capture_epoch, is_alive_fn, send_fn
+            )
+
+    async def _ws_recv_loop(
+        self,
+        reader: asyncio.StreamReader,
+        capture_epoch: int,
+        is_alive_fn: Callable[[], bool],
+        set_dead_fn: Callable[[], None],
+        send_fn: Callable[[int, bytes], Awaitable[None]],
+    ) -> None:
+        committed = ""
+        interim = ""
+
+        async def _on_ping(ping_payload: bytes) -> None:
+            await send_fn(0xA, ping_payload)
+
+        try:
+            while is_alive_fn() and self._is_recording() and capture_epoch == self._get_epoch():
+                op, data = await ws_read_message(reader, on_ping=_on_ping)
+                if op == 0x8:
+                    code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 0
+                    reason = data[2:].decode("utf-8", errors="ignore") if len(data) > 2 else ""
+                    if self._logger is not None:
+                        self._logger.warning(f"Live WS closed by server ({code} {reason})")
+                    set_dead_fn()
+                    break
+                if op == 0x9:
+                    await send_fn(0xA, data)
+                    continue
+                if op in (0x1, 0x2):
+                    alive, committed, interim = self._handle_ws_message(data, committed, interim, capture_epoch)
+                    if not alive:
+                        set_dead_fn()
+        except asyncio.CancelledError:
+            set_dead_fn()
+        except Exception as exc:
+            if self._logger is not None:
+                self._logger.warning(f"Live WS recv stopped: {exc}")
+            set_dead_fn()
+
     async def _live_ws_stream(self) -> bool:
         if not self._settings.get_api_key():
             return False
@@ -180,154 +357,26 @@ class NativeCaptureRunner:
                         writer.write(ws_pack_frame(opcode, payload))
                         await writer.drain()
 
-            async def _on_ping(ping_payload: bytes) -> None:
-                await _ws_send(0xA, ping_payload)
-
             if self._logger is not None:
                 self._logger.info(f"Live WS transcribe session streaming ({LiveWsPool.LIVE_MODEL})")
-            committed = ""
-            interim = ""
-            read_offset = 0
             ws_alive = True
+
+            def _set_dead() -> None:
+                nonlocal ws_alive
+                ws_alive = False
+
+            is_alive_fn = lambda: ws_alive
             gain_smoother = LivePcmGainSmoother(self._settings.get_mic_sensitivity())
-
-            async def _recv_loop() -> None:
-                nonlocal committed, interim, ws_alive
-                try:
-                    while ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
-                        op, data = await ws_read_message(reader, on_ping=_on_ping)
-
-                        if op == 0x8:
-                            code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 0
-                            reason = data[2:].decode("utf-8", errors="ignore") if len(data) > 2 else ""
-                            if self._logger is not None:
-                                self._logger.warning(f"Live WS closed by server ({code} {reason})")
-                            ws_alive = False
-                            break
-
-                        if op == 0x9:
-                            await _ws_send(0xA, data)
-                            continue
-
-                        if op in (0x1, 0x2):
-                            msg = json.loads(data.decode("utf-8", errors="ignore"))
-                            if "error" in msg:
-                                if self._logger is not None:
-                                    self._logger.warning(f"Live WS server error: {msg.get('error')}")
-                                ws_alive = False
-                                break
-
-                            sc = msg.get("serverContent") or {}
-                            f_txt = str((sc.get("inputTranscription") or {}).get("text") or "")
-                            i_txt = str((sc.get("interimInputTranscription") or {}).get("text") or "")
-
-                            if not f_txt and not i_txt:
-                                mt_parts = (sc.get("modelTurn") or {}).get("parts") or []
-                                mt_txt = " ".join(
-                                    str(p.get("text") or "").strip() for p in mt_parts if isinstance(p, dict)
-                                ).strip()
-                                if mt_txt:
-                                    f_txt = mt_txt
-                                elif sc.get("turnComplete") and interim.strip():
-                                    committed = join_transcript_piece(committed, interim.strip())
-                                    interim = ""
-                                else:
-                                    continue
-
-                            if f_txt:
-                                committed = join_transcript_piece(committed, f_txt)
-                                interim = ""
-                            if i_txt:
-                                interim = join_transcript_piece("", i_txt)
-
-                            combined = " ".join(join_transcript_piece(committed, interim).split()).strip()
-                            if combined and self._is_recording() and capture_epoch == self._get_epoch():
-                                self._on_transcript(combined, capture_epoch)
-                except asyncio.CancelledError:
-                    ws_alive = False
-                except Exception as exc:
-                    if self._logger is not None:
-                        self._logger.warning(f"Live WS recv stopped: {exc}")
-                    ws_alive = False
-
-            recv_task = asyncio.create_task(_recv_loop())
+            recv_task = asyncio.create_task(
+                self._ws_recv_loop(reader, capture_epoch, is_alive_fn, _set_dead, _ws_send)
+            )
             pcm_buf = bytearray()
 
             try:
                 if self.is_pipe and self.ws_audio_queue is not None:
-                    while ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
-                        while not self.ws_audio_queue.empty():
-                            try:
-                                pcm_buf.extend(self.ws_audio_queue.get_nowait())
-                            except asyncio.QueueEmpty:
-                                break
-
-                        if len(pcm_buf) < 640:
-                            try:
-                                wait_sec = 0.015 if len(pcm_buf) > 0 else 0.06
-                                chunk = await asyncio.wait_for(self.ws_audio_queue.get(), timeout=wait_sec)
-                                if chunk:
-                                    pcm_buf.extend(chunk)
-                            except asyncio.TimeoutError:
-                                pass
-
-                        if not self._is_recording() or not ws_alive or capture_epoch != self._get_epoch():
-                            break
-                        if not pcm_buf:
-                            continue
-
-                        if len(pcm_buf) > 65536:
-                            del pcm_buf[:-65536]
-
-                        sens_now = self._settings.get_mic_sensitivity()
-                        while len(pcm_buf) > 0 and ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
-                            take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
-                            raw_slice = bytes(pcm_buf[:take])
-                            del pcm_buf[:take]
-                            frame_pcm = gain_smoother.process(raw_slice, sens_now)
-                            audio_msg = json.dumps({
-                                "realtimeInput": {
-                                    "audio": {
-                                        "data": base64.b64encode(frame_pcm).decode("ascii"),
-                                        "mimeType": "audio/pcm;rate=16000",
-                                    }
-                                }
-                            }).encode("utf-8")
-                            await _ws_send(0x1, audio_msg)
+                    await self._pump_pipe_to_ws(pcm_buf, gain_smoother, capture_epoch, is_alive_fn, _ws_send)
                 else:
-                    while ws_alive and self._is_recording() and capture_epoch == self._get_epoch() and self.pcm_path:
-                        await asyncio.sleep(0.02)
-                        if not self._is_recording() or capture_epoch != self._get_epoch() or not self.pcm_path:
-                            break
-
-                        chunk, read_offset = await asyncio.to_thread(
-                            read_pcm_slice_sync, self.pcm_path, read_offset
-                        )
-                        if chunk:
-                            pcm_buf.extend(chunk)
-                            if len(pcm_buf) > 65536:
-                                del pcm_buf[:-65536]
-
-                            level, has_speech = compute_pcm_level_and_speech(
-                                bytes(pcm_buf[-1600:]), self._settings.get_gate_threshold()
-                            )
-                            self._on_level(level, has_speech)
-
-                            sens_now = self._settings.get_mic_sensitivity()
-                            while len(pcm_buf) >= 640 and ws_alive and self._is_recording() and capture_epoch == self._get_epoch():
-                                take = 3200 if len(pcm_buf) > 3200 else len(pcm_buf)
-                                raw_slice = bytes(pcm_buf[:take])
-                                del pcm_buf[:take]
-                                frame_pcm = gain_smoother.process(raw_slice, sens_now)
-                                audio_msg = json.dumps({
-                                    "realtimeInput": {
-                                        "audio": {
-                                            "data": base64.b64encode(frame_pcm).decode("ascii"),
-                                            "mimeType": "audio/pcm;rate=16000",
-                                        }
-                                    }
-                                }).encode("utf-8")
-                                await _ws_send(0x1, audio_msg)
+                    await self._pump_file_to_ws(pcm_buf, gain_smoother, capture_epoch, is_alive_fn, _ws_send)
 
                 if ws_alive and not self._is_recording():
                     try:
@@ -341,11 +390,7 @@ class NativeCaptureRunner:
                 if capture_epoch == self._get_epoch():
                     self.ws_live_connected = False
                 pcm_buf.clear()
-                recv_task.cancel()
-                try:
-                    await recv_task
-                except BaseException:
-                    pass
+                await cancel_task_safely(recv_task, logger=self._logger)
         except Exception as exc:
             if self._logger is not None:
                 self._logger.warning(f"Live WS fallback triggered: {exc}")
@@ -377,6 +422,56 @@ class NativeCaptureRunner:
                 self._logger.warning(f"Live STT preview error: {exc}")
         finally:
             self.live_stt_inflight = False
+
+    async def _run_rest_fallback_loop(
+        self,
+        capture_epoch: int,
+        get_speech_state_fn: Callable[[], Tuple[bool, int]],
+    ) -> None:
+        if self._logger is not None:
+            self._logger.info("Using REST snapshot live transcription fallback")
+        while (
+            self._is_recording()
+            and capture_epoch == self._get_epoch()
+            and (self.is_pipe or self.pcm_path)
+        ):
+            if self.new_audio_event is not None:
+                self.new_audio_event.clear()
+                try:
+                    await asyncio.wait_for(self.new_audio_event.wait(), timeout=0.06)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(0.06)
+            if not self._is_recording() or capture_epoch != self._get_epoch():
+                break
+            if self.is_pipe:
+                pcm_bytes = bytes(self.pcm_buf)
+            elif self.pcm_path:
+                raw_bytes = await asyncio.to_thread(read_file_bytes_sync, self.pcm_path)
+                pcm_bytes = extract_pcm_from_audio_bytes(raw_bytes)
+                del raw_bytes
+                level, has_speech = compute_pcm_level_and_speech(pcm_bytes, self._settings.get_gate_threshold())
+                self._on_level(level, has_speech)
+            else:
+                break
+
+            soft_gate = max(2, self._settings.get_gate_threshold() // 2)
+            speech_det, live_lvl = get_speech_state_fn()
+            tail_has_audio = speech_det or (live_lvl >= soft_gate)
+            if not tail_has_audio and len(pcm_bytes) >= 9600:
+                detected, peak_lvl, _ = has_speech_in_pcm(pcm_bytes[-32000:], soft_gate)
+                if detected or peak_lvl >= soft_gate:
+                    tail_has_audio = True
+
+            if (
+                tail_has_audio
+                and len(pcm_bytes) >= 9600
+                and (len(pcm_bytes) - self.last_stt_bytes) >= 6400
+                and not self.live_stt_inflight
+                and capture_epoch == self._get_epoch()
+            ):
+                await self._run_rest_preview_snapshot(pcm_bytes, capture_epoch)
 
     async def live_transcribe_loop(
         self,
@@ -411,54 +506,11 @@ class NativeCaptureRunner:
             if ws_completed or not self._is_recording() or capture_epoch != self._get_epoch():
                 return
 
-            if self._logger is not None:
-                self._logger.info("Using REST snapshot live transcription fallback")
-            while (
-                self._is_recording()
-                and capture_epoch == self._get_epoch()
-                and (self.is_pipe or self.pcm_path)
-            ):
-                if self.new_audio_event is not None:
-                    self.new_audio_event.clear()
-                    try:
-                        await asyncio.wait_for(self.new_audio_event.wait(), timeout=0.06)
-                    except asyncio.TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(0.06)
-                if not self._is_recording() or capture_epoch != self._get_epoch():
-                    break
-                if self.is_pipe:
-                    pcm_bytes = bytes(self.pcm_buf)
-                elif self.pcm_path:
-                    raw_bytes = await asyncio.to_thread(read_file_bytes_sync, self.pcm_path)
-                    pcm_bytes = extract_pcm_from_audio_bytes(raw_bytes)
-                    del raw_bytes
-                    level, has_speech = compute_pcm_level_and_speech(pcm_bytes, self._settings.get_gate_threshold())
-                    self._on_level(level, has_speech)
-                else:
-                    break
-
-                soft_gate = max(2, self._settings.get_gate_threshold() // 2)
-                speech_det, live_lvl = get_speech_state_fn()
-                tail_has_audio = speech_det or (live_lvl >= soft_gate)
-                if not tail_has_audio and len(pcm_bytes) >= 9600:
-                    detected, peak_lvl, _ = has_speech_in_pcm(pcm_bytes[-32000:], soft_gate)
-                    if detected or peak_lvl >= soft_gate:
-                        tail_has_audio = True
-
-                if (
-                    tail_has_audio
-                    and len(pcm_bytes) >= 9600
-                    and (len(pcm_bytes) - self.last_stt_bytes) >= 6400
-                    and not self.live_stt_inflight
-                    and capture_epoch == self._get_epoch()
-                ):
-                    await self._run_rest_preview_snapshot(pcm_bytes, capture_epoch)
+            await self._run_rest_fallback_loop(capture_epoch, get_speech_state_fn)
         except asyncio.CancelledError:
             pass
         finally:
-            await cancel_task_safely(ws_task)
+            await cancel_task_safely(ws_task, logger=self._logger)
 
     async def terminate_voice_process(self, collect_bytes: bool = False) -> bytes:
         proc = self.proc
@@ -516,8 +568,7 @@ class NativeCaptureRunner:
             self.new_audio_event.set()
         return True
 
-    async def spawn_native_recorder(self) -> Tuple[bool, str, str, bool]:
-        env = resolve_audio_env(self._decky_user)
+    def _build_recorder_candidates(self) -> List[Tuple[str, bool, List[str]]]:
         stdbuf_bin = shutil.which("stdbuf")
         candidates: List[Tuple[str, bool, List[str]]] = []
         parecord_bin = shutil.which("parecord")
@@ -535,69 +586,82 @@ class NativeCaptureRunner:
         pw_record_bin = shutil.which("pw-record")
         if pw_record_bin:
             candidates.append(("pw-record", False, [pw_record_bin, "--format", "s16", "--rate", "16000", "--channels", "1"]))
+        return candidates
 
-        if not candidates:
-            return (False, "", "No SteamOS native audio recorder found.", True)
+    async def _probe_recorder_backend(
+        self, backend_name: str, is_pipe: bool, base_cmd: List[str], env: Dict[str, str]
+    ) -> Tuple[bool, str]:
+        tmp_path = ""
+        cmd = list(base_cmd)
+        if not is_pipe:
+            fd, tmp_path = tempfile.mkstemp(prefix="deck_assist_", suffix=".wav")
+            os.close(fd)
+            cmd.append(tmp_path)
 
-        last_err = "Audio recorder failed to start."
-        for backend_name, is_pipe, base_cmd in candidates:
-            tmp_path = ""
-            cmd = list(base_cmd)
-            if not is_pipe:
-                fd, tmp_path = tempfile.mkstemp(prefix="deck_assist_", suffix=".wav")
-                os.close(fd)
-                cmd.append(tmp_path)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=env,
+                stdout=asyncio.subprocess.PIPE if is_pipe else asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                limit=262144,
+            )
+            await asyncio.sleep(0.02)
 
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    env=env,
-                    stdout=asyncio.subprocess.PIPE if is_pipe else asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                    limit=262144,
-                )
-                await asyncio.sleep(0.02)
+            if proc.returncode is not None:
+                err_out = ""
+                try:
+                    err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.3)
+                    err_out = err_bytes.decode("utf-8", errors="ignore").strip()
+                except (asyncio.TimeoutError, OSError):
+                    pass
 
-                if proc.returncode is not None:
-                    err_out = ""
-                    try:
-                        err_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=0.3)
-                        err_out = err_bytes.decode("utf-8", errors="ignore").strip()
-                    except (asyncio.TimeoutError, OSError):
-                        pass
-
-                    last_err = f"{backend_name} exited ({proc.returncode}): {err_out[:120]}"
-                    if self._logger is not None:
-                        self._logger.warning(last_err)
-                    if tmp_path:
-                        try:
-                            os.unlink(tmp_path)
-                        except OSError:
-                            pass
-                    continue
-
-                self.proc = proc
-                self.pcm_path = tmp_path
-                self.is_pipe = is_pipe
-                self.pcm_buf.clear()
-                self.backend = backend_name
-                self.last_stt_bytes = 0
-                self.live_stt_inflight = False
-                self.ws_live_connected = False
-                self.ws_audio_queue = asyncio.Queue(maxsize=256) if is_pipe else None
-                self.new_audio_event = asyncio.Event()
-
-                if is_pipe:
-                    self.pcm_reader_task = self._track_task(self.pcm_pipe_reader_loop(proc))
-                return (True, backend_name, "", False)
-            except Exception as exc:
-                last_err = f"{backend_name} error: {exc}"
+                err_msg = f"{backend_name} exited ({proc.returncode}): {err_out[:120]}"
                 if self._logger is not None:
-                    self._logger.warning(last_err)
+                    self._logger.warning(err_msg)
                 if tmp_path:
                     try:
                         os.unlink(tmp_path)
                     except OSError:
                         pass
+                return (False, err_msg)
+
+            self.proc = proc
+            self.pcm_path = tmp_path
+            self.is_pipe = is_pipe
+            self.pcm_buf.clear()
+            self.backend = backend_name
+            self.last_stt_bytes = 0
+            self.live_stt_inflight = False
+            self.ws_live_connected = False
+            self.ws_audio_queue = asyncio.Queue(maxsize=256) if is_pipe else None
+            self.new_audio_event = asyncio.Event()
+
+            if is_pipe:
+                self.pcm_reader_task = self._track_task(self.pcm_pipe_reader_loop(proc))
+            return (True, "")
+        except Exception as exc:
+            err_msg = f"{backend_name} error: {exc}"
+            if self._logger is not None:
+                self._logger.warning(err_msg)
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            return (False, err_msg)
+
+    async def spawn_native_recorder(self) -> Tuple[bool, str, str, bool]:
+        env = resolve_audio_env(self._decky_user)
+        candidates = self._build_recorder_candidates()
+        if not candidates:
+            return (False, "", "No SteamOS native audio recorder found.", True)
+
+        last_err = "Audio recorder failed to start."
+        for backend_name, is_pipe, base_cmd in candidates:
+            ok, err_msg = await self._probe_recorder_backend(backend_name, is_pipe, base_cmd, env)
+            if ok:
+                return (True, backend_name, "", False)
+            last_err = err_msg
 
         return (False, "", last_err, True)

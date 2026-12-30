@@ -74,7 +74,9 @@ export function useWebAudioCapture({
     rec.onerror = null;
     try {
       rec.stop();
-    } catch {}
+    } catch {
+      // SpeechRecognition may already be stopped in CEF.
+    }
     webSpeechRecRef.current = null;
   }, []);
 
@@ -105,7 +107,9 @@ export function useWebAudioCapture({
       rec.onerror = () => {};
       rec.start();
       webSpeechRecRef.current = rec;
-    } catch {}
+    } catch {
+      // Optional Web Speech API unavailable or blocked in SteamOS CEF.
+    }
   }, [liveTranscriptRef, onLiveTranscript, recordingModeRef]);
 
   const stopWebLiveHelpers = useCallback(() => {
@@ -127,13 +131,17 @@ export function useWebAudioCapture({
       procRef.current.onaudioprocess = null;
       try {
         procRef.current.disconnect();
-      } catch {}
+      } catch {
+        // Node may already be disconnected during cleanup.
+      }
       procRef.current = null;
     }
     if (gainRef.current) {
       try {
         gainRef.current.disconnect();
-      } catch {}
+      } catch {
+        // Node may already be disconnected during cleanup.
+      }
       gainRef.current = null;
     }
     if (streamRef.current) {

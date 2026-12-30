@@ -192,7 +192,7 @@ class VoiceSessionController:
         if self._logger is not None and hasattr(self._logger, "debug"):
             try:
                 self._logger.debug(message)
-            except Exception:
+            except (AttributeError, OSError, TypeError, ValueError):
                 pass
 
     def _clear_pending_audio(self) -> None:

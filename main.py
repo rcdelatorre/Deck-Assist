@@ -13,6 +13,7 @@ from deck_assist.config_loader import normalize_provider_id
 from deck_assist.gemini_client import GeminiClient
 from deck_assist.live_ws import LiveWsPool
 from deck_assist.openai_compat_client import OpenAICompatClient, validate_provider_key_format
+from deck_assist.public_http import clear_public_http_pools
 from deck_assist.settings_store import ConversationHistory, SettingsStore
 from deck_assist.steam_context import SteamContextResolver
 from deck_assist.voice_session import VoiceSessionController, VoiceState
@@ -72,6 +73,7 @@ class Plugin:
         await asyncio.to_thread(self._store.sweep_stale_temp_files, 0.0, "")
         self._gemini.close()
         self._openai_compat.close()
+        clear_public_http_pools()
         self._gemini.clear_cooldowns()
         self._history.clear()
         self._steam.reset_caches()
@@ -107,8 +109,6 @@ class Plugin:
         if not check.get("ok"):
             return check
         masked = self._store.set_provider_key(pid, clean)
-        if pid != "gemini":
-            self._store.data["active_answer_provider"] = pid
         await asyncio.to_thread(self._store.save_disk)
         return {
             "ok": True,

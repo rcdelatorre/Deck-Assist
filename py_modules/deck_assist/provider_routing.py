@@ -12,7 +12,7 @@ def _log_debug(logger: Any, message: str) -> None:
     if logger is not None and hasattr(logger, "debug"):
         try:
             logger.debug(message)
-        except Exception:
+        except (AttributeError, OSError, TypeError, ValueError):
             pass
 
 
@@ -20,7 +20,7 @@ def _log_warning(logger: Any, message: str) -> None:
     if logger is not None and hasattr(logger, "warning"):
         try:
             logger.warning(message)
-        except Exception:
+        except (AttributeError, OSError, TypeError, ValueError):
             pass
 
 

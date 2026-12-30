@@ -101,7 +101,9 @@ export function useScreenPeek({
           if (typeof menuStore?.IsAnySideMenuVisible === "function" && !menuStore.IsAnySideMenuVisible()) {
             reopenDeckyQam();
           }
-        } catch {}
+        } catch {
+          // Optional SteamUI menu store may throw during transition.
+        }
         visionPeekRef.current = false;
         scheduleFocusRestore("voice-btn");
       }, 95);

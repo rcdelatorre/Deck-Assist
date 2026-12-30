@@ -4,6 +4,78 @@ import type { ActiveGameInfo, TipData, VoiceState } from "../types";
 import { formatTipBlocks } from "../utils/tipFormatting";
 import { DeckAssistLogoSvg } from "./Icons";
 
+const STYLES = {
+  stackGap8: { display: "flex", flexDirection: "column", gap: 8 },
+  transcriptQuote: {
+    background: "rgba(7, 11, 18, 0.8)",
+    border: "1px solid rgba(148, 163, 184, 0.14)",
+    borderRadius: 7,
+    padding: "8px 10px",
+    fontSize: 11,
+    lineHeight: 1.45,
+    color: "#CBD5E1",
+  },
+  headerBar: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    padding: "10px 12px",
+    background: "#131C2D",
+    borderBottom: "1px solid rgba(148, 163, 184, 0.14)",
+  },
+  contextBanner: {
+    padding: "6px 12px",
+    background: "#0B111C",
+    borderBottom: "1px solid rgba(148, 163, 184, 0.10)",
+    fontSize: 11,
+    lineHeight: 1.35,
+    color: "#94A3B8",
+    overflowWrap: "anywhere",
+    display: "-webkit-box",
+    WebkitLineClamp: 2,
+    WebkitBoxOrient: "vertical",
+    overflow: "hidden",
+  },
+  bodyWrap: { padding: "12px", display: "flex", flexDirection: "column", gap: 10 },
+  errorBanner: {
+    background: "rgba(136, 19, 55, 0.35)",
+    border: "1px solid rgba(251, 113, 133, 0.35)",
+    borderRadius: 7,
+    padding: "9px 11px",
+    fontSize: 11,
+    lineHeight: 1.48,
+    color: "#FECDD3",
+  },
+  fallbackNote: {
+    background: "rgba(120, 53, 15, 0.34)",
+    border: "1px solid rgba(251, 191, 36, 0.40)",
+    borderRadius: 7,
+    padding: "6px 9px",
+    fontSize: 11,
+    fontWeight: 500,
+    lineHeight: 1.4,
+    color: "#FDE68A",
+  },
+  searchNote: {
+    fontSize: 11,
+    lineHeight: 1.4,
+    color: "#FCD34D",
+    background: "rgba(120, 53, 15, 0.25)",
+    border: "1px solid rgba(251, 191, 36, 0.25)",
+    borderRadius: 6,
+    padding: "5px 8px",
+  },
+  actionCue: {
+    borderTop: "1px solid rgba(148, 163, 184, 0.14)",
+    paddingTop: 9,
+    fontSize: 11,
+    fontWeight: 500,
+    lineHeight: 1.45,
+    color: "#6EE7B7",
+  },
+} satisfies Record<string, React.CSSProperties>;
+
 export interface ResponseCardProps {
   responseBoxRef: React.Ref<HTMLDivElement>;
   voiceState: VoiceState;
@@ -36,7 +108,7 @@ interface RecordingViewProps {
 
 function RecordingView({ micLevel, gateThreshold, speechDetected, liveTranscript }: RecordingViewProps) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div style={STYLES.stackGap8}>
       <div
         style={{
           display: "flex",
@@ -127,19 +199,9 @@ interface ThinkingViewProps {
 
 function ThinkingView({ pendingTranscript, thinkingStatus, activeProviderLabel }: ThinkingViewProps) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div style={STYLES.stackGap8}>
       {pendingTranscript && (
-        <div
-          style={{
-            background: "rgba(7, 11, 18, 0.8)",
-            border: "1px solid rgba(148, 163, 184, 0.14)",
-            borderRadius: 7,
-            padding: "8px 10px",
-            fontSize: 11,
-            lineHeight: 1.45,
-            color: "#CBD5E1",
-          }}
-        >
+        <div style={STYLES.transcriptQuote}>
           <span style={{ color: "#94A3B8" }}>You asked: </span>“{pendingTranscript}”
         </div>
       )}
@@ -155,34 +217,13 @@ function TipContentView({ tip }: { tip: TipData }) {
   return (
     <>
       {tip.transcript && (
-        <div
-          style={{
-            background: "rgba(7, 11, 18, 0.8)",
-            border: "1px solid rgba(148, 163, 184, 0.14)",
-            borderRadius: 7,
-            padding: "8px 10px",
-            fontSize: 11,
-            lineHeight: 1.45,
-            color: "#CBD5E1",
-          }}
-        >
+        <div style={STYLES.transcriptQuote}>
           <span style={{ color: "#94A3B8" }}>You asked: </span>“{tip.transcript}”
         </div>
       )}
 
       {tip.fallbackNote && (
-        <div
-          style={{
-            background: "rgba(120, 53, 15, 0.34)",
-            border: "1px solid rgba(251, 191, 36, 0.40)",
-            borderRadius: 7,
-            padding: "6px 9px",
-            fontSize: 11,
-            fontWeight: 500,
-            lineHeight: 1.4,
-            color: "#FDE68A",
-          }}
-        >
+        <div style={STYLES.fallbackNote}>
           {tip.fallbackNote}
         </div>
       )}
@@ -233,32 +274,13 @@ function TipContentView({ tip }: { tip: TipData }) {
       )}
 
       {tip.searchNote && (
-        <div
-          style={{
-            fontSize: 11,
-            lineHeight: 1.4,
-            color: "#FCD34D",
-            background: "rgba(120, 53, 15, 0.25)",
-            border: "1px solid rgba(251, 191, 36, 0.25)",
-            borderRadius: 6,
-            padding: "5px 8px",
-          }}
-        >
+        <div style={STYLES.searchNote}>
           {tip.searchNote}
         </div>
       )}
 
       {tip.actionCue && (
-        <div
-          style={{
-            borderTop: "1px solid rgba(148, 163, 184, 0.14)",
-            paddingTop: 9,
-            fontSize: 11,
-            fontWeight: 500,
-            lineHeight: 1.45,
-            color: "#6EE7B7",
-          }}
-        >
+        <div style={STYLES.actionCue}>
           {tip.actionCue}
         </div>
       )}
@@ -367,17 +389,7 @@ export function ResponseCard({
 
       style={{ border: containerBorder }}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          padding: "10px 12px",
-          background: "#131C2D",
-          borderBottom: "1px solid rgba(148, 163, 184, 0.14)",
-        }}
-      >
+      <div style={STYLES.headerBar}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
           <span style={{ color: voiceState === "thinking" ? "#FBBF24" : "#38BDF8", display: "flex", flexShrink: 0 }}>
             <DeckAssistLogoSvg size={14} />
@@ -410,38 +422,13 @@ export function ResponseCard({
         </div>
       </div>
 
-      <div
-        style={{
-          padding: "6px 12px",
-          background: "#0B111C",
-          borderBottom: "1px solid rgba(148, 163, 184, 0.10)",
-          fontSize: 11,
-          lineHeight: 1.35,
-          color: "#94A3B8",
-          overflowWrap: "anywhere",
-          display: "-webkit-box",
-          WebkitLineClamp: 2,
-          WebkitBoxOrient: "vertical",
-          overflow: "hidden",
-        }}
-      >
+      <div style={STYLES.contextBanner}>
         {contextBannerText}
       </div>
 
-      <div style={{ padding: "12px", display: "flex", flexDirection: "column", gap: 10 }}>
+      <div style={STYLES.bodyWrap}>
         {responseError && (
-          <div
-            role="alert"
-            style={{
-              background: "rgba(136, 19, 55, 0.35)",
-              border: "1px solid rgba(251, 113, 133, 0.35)",
-              borderRadius: 7,
-              padding: "9px 11px",
-              fontSize: 11,
-              lineHeight: 1.48,
-              color: "#FECDD3",
-            }}
-          >
+          <div role="alert" style={STYLES.errorBanner}>
             {responseError}
           </div>
         )}

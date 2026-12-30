@@ -266,7 +266,9 @@ function QuickAccessSettings() {
         setActiveGame(info);
         return info;
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[DeckAssist] detectActiveGame failed, using SteamUI fallback:", err);
+    }
     if (fe.title) {
       const info: ActiveGameInfo = { ...fe, title: fe.title, appid: Number(fe.appid || 0), is_game: true };
       qamStore.activeGame = info;

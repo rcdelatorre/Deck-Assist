@@ -384,7 +384,9 @@ export function useVoiceAssistantActions({
         scrollResponseIntoView();
         return;
       }
-    } catch {}
+    } catch (err) {
+      console.warn("[DeckAssist] native voice start failed, falling back to Web Audio:", err);
+    }
 
     try {
       recordingModeRef.current = "web";

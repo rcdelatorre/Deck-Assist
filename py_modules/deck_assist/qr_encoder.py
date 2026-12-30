@@ -129,20 +129,11 @@ def _qr_penalty(grid: list, size: int) -> int:
     return score
 
 
-def encode_qr_rows(text: str) -> list:
-    """Encode UTF-8 text into a list of '0'/'1' strings representing QR matrix rows."""
-    raw = text.encode("utf-8")
-    version = 1
-    while version <= 6 and len(raw) > _QR_ECC_M[version][1] - 2:
-        version += 1
-    if version > 6:
-        version = 6
-    size, data_cw, ec_per_blk, num_blocks, align = _QR_ECC_M[version]
+def _encode_qr_data_codewords(raw: bytes, data_cw: int, ec_per_blk: int, num_blocks: int, version: int) -> list:
     payload = list(raw[: data_cw - 2])
+    bits: list = []
 
-    bits = []
-
-    def push_bits(val: int, length: int):
+    def push_bits(val: int, length: int) -> None:
         for i in range(length - 1, -1, -1):
             bits.append((val >> i) & 1)
 
@@ -189,16 +180,19 @@ def encode_qr_rows(text: str) -> list:
             stream_bits.append((byte >> i) & 1)
     if version >= 2:
         stream_bits.extend([0] * 7)
+    return stream_bits
 
+
+def _build_qr_function_matrix(size: int, version: int, align: list):
     is_func = [[False] * size for _ in range(size)]
     base_grid = [[0] * size for _ in range(size)]
 
-    def set_func(r: int, c: int, val: int):
+    def set_func(r: int, c: int, val: int) -> None:
         if 0 <= r < size and 0 <= c < size:
             base_grid[r][c] = val
             is_func[r][c] = True
 
-    def draw_finder(top: int, left: int):
+    def draw_finder(top: int, left: int) -> None:
         for dr in range(-1, 8):
             for dc in range(-1, 8):
                 r, c = top + dr, left + dc
@@ -242,6 +236,10 @@ def encode_qr_rows(text: str) -> list:
         if i < 7 and not is_func[size - 1 - i][8]:
             set_func(size - 1 - i, 8, 0)
 
+    return base_grid, is_func
+
+
+def _place_qr_data_bits(base_grid: list, is_func: list, size: int, stream_bits: list) -> list:
     data_coords = []
     bit_idx = 0
     up = True
@@ -260,7 +258,10 @@ def encode_qr_rows(text: str) -> list:
                     data_coords.append((r, c))
         col -= 2
         up = not up
+    return data_coords
 
+
+def _apply_best_qr_mask(base_grid: list, data_coords: list, size: int) -> list:
     fmt_coords_1 = [
         (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
         (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
@@ -288,5 +289,20 @@ def encode_qr_rows(text: str) -> list:
         if sc < best_score:
             best_score = sc
             best_grid = cand
+    return best_grid
 
+
+def encode_qr_rows(text: str) -> list:
+    """Encode UTF-8 text into a list of '0'/'1' strings representing QR matrix rows."""
+    raw = text.encode("utf-8")
+    version = 1
+    while version <= 6 and len(raw) > _QR_ECC_M[version][1] - 2:
+        version += 1
+    if version > 6:
+        version = 6
+    size, data_cw, ec_per_blk, num_blocks, align = _QR_ECC_M[version]
+    stream_bits = _encode_qr_data_codewords(raw, data_cw, ec_per_blk, num_blocks, version)
+    base_grid, is_func = _build_qr_function_matrix(size, version, align)
+    data_coords = _place_qr_data_bits(base_grid, is_func, size, stream_bits)
+    best_grid = _apply_best_qr_mask(base_grid, data_coords, size)
     return ["".join("1" if cell else "0" for cell in row) for row in best_grid]

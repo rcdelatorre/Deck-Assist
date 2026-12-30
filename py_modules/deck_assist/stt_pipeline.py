@@ -53,6 +53,38 @@ def prepare_audio_for_stt(
     return (audio_b64, "")
 
 
+async def _run_stt_model_attempt(
+    gemini: GeminiClient,
+    model_name: str,
+    audio_part: dict,
+    stt_prompt: dict,
+    timeout_sec: float,
+    log_label: str,
+    logger: Any = None,
+) -> Tuple[bool, str, Optional[Exception], Optional[str]]:
+    try:
+        t_raw = await asyncio.to_thread(
+            gemini.call_single_model_once,
+            model_name,
+            [audio_part, stt_prompt],
+            "",
+            False,
+            None,
+            timeout_sec,
+        )
+        gemini.clear_model_cooldown(model_name)
+        cleaned = str(t_raw or "").strip().strip('"').strip("'")
+        return (True, cleaned, None, None)
+    except Exception as exc:
+        msg = str(exc)
+        if is_auth_error(msg):
+            return (False, "", exc, format_gemini_error(msg))
+        gemini.mark_model_cooldown(model_name, msg)
+        if logger is not None:
+            logger.warning(f"{log_label} ({msg})")
+        return (False, "", exc, None)
+
+
 async def transcribe_audio_clip(
     gemini: GeminiClient,
     audio_b64: str,
@@ -66,7 +98,6 @@ async def transcribe_audio_clip(
     clean_hint = clean_transcript_text(live_hint)
     models = tuple(GeminiClient.TRANSCRIBE_REST_MODELS)
     primary_stt = models[0]
-    cleaned = ""
     transcribe_err: Optional[Exception] = None
     stt_prompt = {
         "text": 'Transcribe this spoken audio verbatim. Output only the spoken words, or "[inaudible]" if silent or non-speech.'
@@ -83,61 +114,29 @@ async def transcribe_audio_clip(
         for attempt, delay_sec in enumerate(stt_delays):
             if attempt > 0:
                 await asyncio.sleep(delay_sec + (secrets.randbelow(120) / 1000.0))
-            try:
-                t_raw = await asyncio.to_thread(
-                    gemini.call_single_model_once,
-                    primary_stt,
-                    [audio_part, stt_prompt],
-                    "",
-                    False,
-                    None,
-                    stt_timeout,
-                )
-                gemini.clear_model_cooldown(primary_stt)
-                cleaned = str(t_raw or "").strip().strip('"').strip("'")
-                return (True, cleaned, None, None)
-            except Exception as exc:
-                transcribe_err = exc
-                msg = str(exc)
-                if is_auth_error(msg):
-                    return (False, "", exc, format_gemini_error(msg))
-                gemini.mark_model_cooldown(primary_stt, msg)
-                if logger is not None:
-                    if allow_retries:
-                        logger.warning(f"{primary_stt} attempt {attempt + 1} failed ({msg})")
-                    else:
-                        logger.warning(f"{primary_stt} failed ({msg}), trying fallback STT")
-                if not allow_retries or is_quota_error(msg) or not is_transient_error(msg):
-                    break
+            log_label = f"{primary_stt} attempt {attempt + 1} failed" if allow_retries else f"{primary_stt} failed"
+            ok, cleaned, exc, auth_err = await _run_stt_model_attempt(
+                gemini, primary_stt, audio_part, stt_prompt, stt_timeout, log_label, logger
+            )
+            if ok or auth_err:
+                return (ok, cleaned, exc, auth_err)
+            transcribe_err = exc
+            msg = str(exc or "")
+            if not allow_retries or is_quota_error(msg) or not is_transient_error(msg):
+                break
 
-    # Mirror Web Preview fallback across remaining REST transcribe models when no live hint exists
     if not clean_hint or not allow_retries:
         for fallback_model in models[1:]:
             if gemini.is_model_on_cooldown(fallback_model):
                 continue
-            try:
-                t_raw = await asyncio.to_thread(
-                    gemini.call_single_model_once,
-                    fallback_model,
-                    [audio_part, stt_prompt],
-                    "",
-                    False,
-                    None,
-                    5.5,
-                )
-                gemini.clear_model_cooldown(fallback_model)
-                cleaned = str(t_raw or "").strip().strip('"').strip("'")
-                return (True, cleaned, None, None)
-            except Exception as exc:
-                transcribe_err = exc
-                msg = str(exc)
-                if is_auth_error(msg):
-                    return (False, "", exc, format_gemini_error(msg))
-                gemini.mark_model_cooldown(fallback_model, msg)
-                if logger is not None:
-                    logger.warning(f"Fallback STT {fallback_model} failed ({msg})")
+            ok, cleaned, exc, auth_err = await _run_stt_model_attempt(
+                gemini, fallback_model, audio_part, stt_prompt, 5.5, f"Fallback STT {fallback_model} failed", logger
+            )
+            if ok or auth_err:
+                return (ok, cleaned, exc, auth_err)
+            transcribe_err = exc
 
-    return (False, cleaned, transcribe_err, None)
+    return (False, "", transcribe_err, None)
 
 
 def extract_transcript_from_voice_json(raw: str) -> str:

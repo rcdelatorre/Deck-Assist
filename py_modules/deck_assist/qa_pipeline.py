@@ -118,16 +118,15 @@ class _TextPassContext:
     logger: Any = None
 
 
-async def _run_text_pass(
+def _build_text_pass_request(
     pass_ctx: _TextPassContext,
     *,
-    can_retry_screen: bool = False,
-    allow_retry_flag: bool = False,
-    live_ctx: Optional[Dict[str, Any]] = None,
-    search_unavailable: bool = False,
-    search_note: str = "",
-    visual_subject: str = "",
-) -> Dict[str, Any]:
+    can_retry_screen: bool,
+    allow_retry_flag: bool,
+    live_ctx: Optional[Dict[str, Any]],
+    search_unavailable: bool,
+    visual_subject: str,
+) -> Tuple[list, str, Dict[str, Any], bool, bool, list]:
     resolved_title = pass_ctx.ctx["title"]
     is_game = bool(pass_ctx.ctx["is_game"])
     clean_subject = sanitize_detected_subject(visual_subject)
@@ -142,7 +141,6 @@ async def _run_text_pass(
         if has_vision
         else None
     )
-
     history_block = pass_ctx.history.format_block()
     subject_line = f'Visually identified subject on screen: "{clean_subject}"' if clean_subject else ""
     text_prompt = "\n\n".join(
@@ -158,15 +156,10 @@ async def _run_text_pass(
     context_block = str((live_ctx or {}).get("contextBlock") or "").strip()
     sources = list((live_ctx or {}).get("sources") or [])[:3]
     has_live = bool(context_block)
-
     prompt_text = f"{text_prompt}\n\n{context_block}" if context_block else text_prompt
     parts = [image_part, {"text": prompt_text}] if image_part else [{"text": prompt_text}]
 
-    lacks_explicit_subject = not has_explicit_query_subject(
-        pass_ctx.question_text,
-        resolved_title,
-        is_game=is_game,
-    )
+    lacks_explicit_subject = not has_explicit_query_subject(pass_ctx.question_text, resolved_title, is_game=is_game)
     sys_instr = build_system_instruction(
         pass_ctx.settings_data,
         resolved_title,
@@ -179,17 +172,39 @@ async def _run_text_pass(
         has_live_context=has_live,
         search_unavailable=search_unavailable and not has_live,
     )
-    if allow_retry_flag and (pass_ctx.schema is None or pass_ctx.schema is TIP_RESPONSE_SCHEMA):
-        active_schema = TIP_RESPONSE_WITH_SEARCH_SCHEMA
-    else:
-        active_schema = pass_ctx.schema or TIP_RESPONSE_SCHEMA
+    active_schema = (
+        TIP_RESPONSE_WITH_SEARCH_SCHEMA
+        if allow_retry_flag and (pass_ctx.schema is None or pass_ctx.schema is TIP_RESPONSE_SCHEMA)
+        else (pass_ctx.schema or TIP_RESPONSE_SCHEMA)
+    )
+    return (parts, sys_instr, active_schema, has_vision, has_live, sources)
 
+
+async def _run_text_pass(
+    pass_ctx: _TextPassContext,
+    *,
+    can_retry_screen: bool = False,
+    allow_retry_flag: bool = False,
+    live_ctx: Optional[Dict[str, Any]] = None,
+    search_unavailable: bool = False,
+    search_note: str = "",
+    visual_subject: str = "",
+) -> Dict[str, Any]:
+    resolved_title = pass_ctx.ctx["title"]
+    is_game = bool(pass_ctx.ctx["is_game"])
+    parts, sys_instr, active_schema, has_vision, has_live, sources = _build_text_pass_request(
+        pass_ctx,
+        can_retry_screen=can_retry_screen,
+        allow_retry_flag=allow_retry_flag,
+        live_ctx=live_ctx,
+        search_unavailable=search_unavailable,
+        visual_subject=visual_subject,
+    )
     resolved_provider = _resolve_answer_provider(
         pass_ctx.settings_data,
         pass_ctx.openai_compat,
         pass_ctx.answer_provider,
     )
-
     if pass_ctx.on_status is not None:
         provider_label = str(get_provider_spec(resolved_provider).get("shortLabel") or resolved_provider)
         pass_ctx.on_status(f"Fetching {provider_label} response...")
@@ -207,7 +222,6 @@ async def _run_text_pass(
         on_status=pass_ctx.on_status,
         logger=pass_ctx.logger,
     )
-
     return normalize_tip(
         raw_out,
         resolved_title,
@@ -322,6 +336,37 @@ async def _escalate_search_with_ctx(
     return tip_out
 
 
+def _plan_search_gating(
+    settings_data: Dict[str, Any],
+    question_text: str,
+    resolved_title: str,
+    is_game: bool,
+    has_vision: bool,
+    can_retry_screen: bool,
+    allow_search_retry: bool,
+    force_search: bool,
+) -> Tuple[bool, bool, bool]:
+    search_enabled = bool(settings_data.get("search_grounding_enabled", True))
+    stage_a_would_search = bool(
+        search_enabled
+        and (force_search or should_use_web_search(question_text, is_game=is_game, search_enabled=True))
+    )
+    defer_for_vision = bool(
+        stage_a_would_search
+        and (
+            should_defer_search_for_vision(question_text, has_vision, is_game=is_game, active_title=resolved_title)
+            or (
+                can_retry_screen
+                and should_capture_vision(question_text, is_game=is_game)
+                and not has_explicit_query_subject(question_text, resolved_title, is_game=is_game)
+            )
+        )
+    )
+    stage_a_search = bool(stage_a_would_search and not defer_for_vision)
+    can_retry_search = bool(search_enabled and allow_search_retry and not stage_a_search)
+    return (stage_a_search, defer_for_vision, can_retry_search)
+
+
 async def run_text_qa_turn(
     gemini: GeminiClient,
     settings_data: Dict[str, Any],
@@ -349,100 +394,81 @@ async def run_text_qa_turn(
     is_game = bool(ctx["is_game"])
     has_vision = bool(shot_b64 and vision_enabled)
     can_retry_screen = bool(vision_enabled and allow_screen_retry and not has_vision)
-
-    search_enabled = bool(settings_data.get("search_grounding_enabled", True))
-    stage_a_would_search = bool(
-        search_enabled
-        and (force_search or should_use_web_search(question_text, is_game=is_game, search_enabled=True))
+    stage_a_search, defer_for_vision, can_retry_search = _plan_search_gating(
+        settings_data, question_text, resolved_title, is_game, has_vision, can_retry_screen, allow_search_retry, force_search
     )
-
-    # Defer Stage-A live search when the question lacks an explicit named subject and
-    # either a screenshot is attached OR a screen peek is about to be requested.
-    defer_for_vision = bool(
-        stage_a_would_search
-        and (
-            should_defer_search_for_vision(question_text, has_vision, is_game=is_game, active_title=resolved_title)
-            or (
-                can_retry_screen
-                and should_capture_vision(question_text, is_game=is_game)
-                and not has_explicit_query_subject(question_text, resolved_title, is_game=is_game)
-            )
-        )
-    )
-    stage_a_search = bool(stage_a_would_search and not defer_for_vision)
-    can_retry_search = bool(search_enabled and allow_search_retry and not stage_a_search)
-
     pass_ctx = _TextPassContext(
-        gemini=gemini,
-        settings_data=settings_data,
-        history=history,
-        ctx=ctx,
-        question_text=question_text,
-        scene_context=scene_context,
-        shot_b64=shot_b64,
-        shot_mime=shot_mime,
-        vision_enabled=vision_enabled,
-        schema=schema,
-        total_budget_sec=total_budget_sec,
-        question_prefix=question_prefix,
-        openai_compat=openai_compat,
-        answer_provider=answer_provider,
-        on_status=on_status,
-        logger=logger,
+        gemini=gemini, settings_data=settings_data, history=history, ctx=ctx, question_text=question_text,
+        scene_context=scene_context, shot_b64=shot_b64, shot_mime=shot_mime, vision_enabled=vision_enabled,
+        schema=schema, total_budget_sec=total_budget_sec, question_prefix=question_prefix,
+        openai_compat=openai_compat, answer_provider=answer_provider, on_status=on_status, logger=logger,
     )
 
     if stage_a_search:
         live_ctx = await _fetch_live_context_for_turn(
-            ctx,
-            question_text,
-            escalate_game_news=bool(prefer_game_news and is_game),
-            on_status=on_status,
+            ctx, question_text, escalate_game_news=bool(prefer_game_news and is_game), on_status=on_status
         )
         has_live = bool(str(live_ctx.get("contextBlock") or "").strip())
-
         tip_data = await _run_text_pass(
-            pass_ctx,
-            can_retry_screen=can_retry_screen,
-            live_ctx=live_ctx,
-            search_unavailable=not has_live,
-            search_note="" if has_live else UNVERIFIED_SEARCH_NOTE,
+            pass_ctx, can_retry_screen=can_retry_screen, live_ctx=live_ctx,
+            search_unavailable=not has_live, search_note="" if has_live else UNVERIFIED_SEARCH_NOTE,
         )
     else:
-        tip_data = await _run_text_pass(
-            pass_ctx,
-            can_retry_screen=can_retry_screen,
-            allow_retry_flag=can_retry_search,
-        )
+        tip_data = await _run_text_pass(pass_ctx, can_retry_screen=can_retry_screen, allow_retry_flag=can_retry_search)
         if can_retry_screen and tip_data.get("needsScreen"):
             return (tip_data, True)
-
         detected_subject = sanitize_detected_subject(tip_data.get("detectedSubject", ""))
         should_escalate = can_retry_search and (
             bool(tip_data.get("needsWebSearch"))
-            or (
-                defer_for_vision
-                and has_vision
-                and (bool(detected_subject) or is_game)
-            )
+            or (defer_for_vision and has_vision and (bool(detected_subject) or is_game))
         )
-
         if should_escalate:
             tip_data = await _escalate_search_with_ctx(
-                pass_ctx,
-                tip_data,
-                prefer_game_news=is_game or bool(detected_subject),
-                record_history=False,
+                pass_ctx, tip_data, prefer_game_news=is_game or bool(detected_subject), record_history=False
             )
-        elif defer_for_vision and has_vision and not detected_subject and not is_game:
-            if not tip_data.get("searchNote"):
-                tip_data = dict(tip_data)
-                tip_data["searchNote"] = UNVERIFIED_SEARCH_NOTE
+        elif defer_for_vision and has_vision and not detected_subject and not is_game and not tip_data.get("searchNote"):
+            tip_data = {**tip_data, "searchNote": UNVERIFIED_SEARCH_NOTE}
 
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, True)
-
     history.record(resolved_title, question_text, tip_data["tip"], tip_data["contextScope"])
     return (tip_data, False)
+
+
+def _build_multimodal_voice_request(
+    settings_data: Dict[str, Any],
+    history: ConversationHistory,
+    ctx: Dict[str, Any],
+    audio_b64: str,
+    audio_mime: str,
+    scene_context: str,
+    shot_b64: str,
+    shot_mime: str,
+    has_vision: bool,
+    can_retry_screen: bool,
+    can_retry_search: bool,
+) -> Tuple[list, str, Dict[str, Any]]:
+    profile = settings_data.get("account_profile", {})
+    normalize_profile_fields(profile)
+    spoiler = profile.get("spoiler_policy", "balanced")
+    style = profile.get("assistant_style", "concise")
+    image_part = {"inlineData": {"mimeType": shot_mime or "image/jpeg", "data": shot_b64}} if has_vision else None
+    audio_part = {"inlineData": {"mimeType": audio_mime, "data": audio_b64}}
+    sys_instr = build_system_instruction(
+        settings_data, ctx["title"], scene_context, is_game=bool(ctx["is_game"]), game_ctx=ctx,
+        has_vision=has_vision, allow_screen_retry=can_retry_screen, allow_search_retry=can_retry_search, has_live_context=False,
+    )
+    voice_prompt = "\n".join(
+        part for part in (
+            history.format_block(),
+            "Listen carefully to the spoken human voice in this audio clip.",
+            'Set "transcript" to the exact verbatim words spoken (or "[inaudible]" if silent or unclear).',
+            f'Directly answer that exact question in "title", "tip", "actionCue", "category", and "contextScope" (Spoiler Policy: {spoiler}, Style: {style}).',
+        ) if part
+    )
+    voice_parts = [audio_part, image_part, {"text": voice_prompt}] if image_part else [audio_part, {"text": voice_prompt}]
+    voice_schema = VOICE_RESPONSE_WITH_SEARCH_SCHEMA if can_retry_search else VOICE_RESPONSE_SCHEMA
+    return (voice_parts, sys_instr, voice_schema)
 
 
 async def run_multimodal_voice_qa_turn(
@@ -463,81 +489,25 @@ async def run_multimodal_voice_qa_turn(
     """Transcribe and answer directly from audio in one multimodal Gemini call."""
     resolved_title = ctx["title"]
     is_game = bool(ctx["is_game"])
-    profile = settings_data.get("account_profile", {})
-    normalize_profile_fields(profile)
-    spoiler = profile.get("spoiler_policy", "balanced")
-    style = profile.get("assistant_style", "concise")
-
     has_vision = bool(shot_b64 and vision_enabled)
     can_retry_screen = bool(vision_enabled and allow_screen_retry and not has_vision)
-    search_enabled = bool(settings_data.get("search_grounding_enabled", True))
-    can_retry_search = bool(search_enabled and allow_search_retry)
-    image_part = (
-        {"inlineData": {"mimeType": shot_mime or "image/jpeg", "data": shot_b64}}
-        if has_vision
-        else None
+    can_retry_search = bool(settings_data.get("search_grounding_enabled", True) and allow_search_retry)
+    voice_parts, sys_instr, voice_schema = _build_multimodal_voice_request(
+        settings_data, history, ctx, audio_b64, audio_mime, scene_context,
+        shot_b64, shot_mime, has_vision, can_retry_screen, can_retry_search,
     )
-    audio_part = {"inlineData": {"mimeType": audio_mime, "data": audio_b64}}
-
-    sys_instr = build_system_instruction(
-        settings_data,
-        resolved_title,
-        scene_context,
-        is_game=is_game,
-        game_ctx=ctx,
-        has_vision=has_vision,
-        allow_screen_retry=can_retry_screen,
-        allow_search_retry=can_retry_search,
-        has_live_context=False,
-    )
-    history_block = history.format_block()
-    voice_prompt = "\n".join(
-        part
-        for part in (
-            history_block,
-            "Listen carefully to the spoken human voice in this audio clip.",
-            'Set "transcript" to the exact verbatim words spoken (or "[inaudible]" if silent or unclear).',
-            f'Directly answer that exact question in "title", "tip", "actionCue", "category", and "contextScope" (Spoiler Policy: {spoiler}, Style: {style}).',
-        )
-        if part
-    )
-    voice_parts = (
-        [audio_part, image_part, {"text": voice_prompt}]
-        if image_part
-        else [audio_part, {"text": voice_prompt}]
-    )
-    voice_schema = VOICE_RESPONSE_WITH_SEARCH_SCHEMA if can_retry_search else VOICE_RESPONSE_SCHEMA
-
-    raw, _meta = await _call_model_turn(
-        gemini,
-        voice_parts,
-        sys_instr,
-        True,
-        voice_schema,
-        total_budget_sec,
-    )
-
+    raw, _meta = await _call_model_turn(gemini, voice_parts, sys_instr, True, voice_schema, total_budget_sec)
     cleaned_mm = extract_transcript_from_voice_json(raw)
     if not cleaned_mm or "[inaudible]" in cleaned_mm.lower() or len(cleaned_mm) < 2:
         return (None, "", False)
 
-    tip_data = normalize_tip(
-        raw,
-        resolved_title,
-        is_game=is_game,
-        used_vision=has_vision,
-        provider_id="gemini",
-        provider_label="Gemini",
-    )
-
+    tip_data = normalize_tip(raw, resolved_title, is_game=is_game, used_vision=has_vision, provider_id="gemini", provider_label="Gemini")
     if can_retry_screen and tip_data.get("needsScreen"):
         return (tip_data, cleaned_mm, True)
-
-    will_escalate_search = can_retry_search and (
+    will_escalate = can_retry_search and (
         bool(tip_data.get("needsWebSearch"))
         or should_use_web_search(cleaned_mm, is_game=is_game, search_enabled=True)
     )
-    if not will_escalate_search:
+    if not will_escalate:
         history.record(resolved_title, cleaned_mm, tip_data["tip"], tip_data["contextScope"])
-
     return (tip_data, cleaned_mm, False)

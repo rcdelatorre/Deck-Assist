@@ -240,15 +240,7 @@ def extract_relevant_news_excerpt(raw_contents: str, question: str = "", max_len
     return joined
 
 
-def fetch_steam_news(
-    app_id: int,
-    fetch_fn=_fetch_json_sync,
-    prioritize_patches: bool = True,
-    question: str = "",
-) -> Optional[str]:
-    """Return official Steam news/patch announcements with query-aware section windowing."""
-    if app_id <= 0:
-        return None
+def _fetch_merged_news_items(app_id: int, fetch_fn) -> List[Dict[str, Any]]:
     base = (
         f"https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/"
         f"?appid={int(app_id)}&count=12&maxlength=4000&feeds=steam_community_announcements"
@@ -292,69 +284,88 @@ def fetch_steam_news(
                     seen_keys.add(key)
                     merged_items.append(item)
 
-    valid_items = [it for it in merged_items if isinstance(it, dict) and str(it.get("title") or "").strip()]
-    if not valid_items:
-        return None
+    return [it for it in merged_items if isinstance(it, dict) and str(it.get("title") or "").strip()]
 
+
+def _select_news_items(
+    valid_items: List[Dict[str, Any]],
+    prioritize_patches: bool,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], float]:
     by_date_desc = sorted(valid_items, key=lambda it: float(it.get("date") or 0), reverse=True)
     newest_ts = float(by_date_desc[0].get("date") or 0)
-
-    if prioritize_patches:
-        def _patch_rank(item: Dict[str, Any]) -> Tuple[int, float]:
-            tags = [str(t).lower() for t in (item.get("tags") or [])]
-            title = clean_snippet(str(item.get("title") or ""), 120)
-            ts = float(item.get("date") or 0)
-            score = 0
-            if "patchnotes" in tags:
-                score += 20
-            if _PATCH_TITLE_RE.search(title):
-                score += 15
-            if newest_ts > 0 and ts > 0 and (newest_ts - ts) > 60 * 86400:
-                score -= 25
-            return (score, ts)
-
-        ranked_patches = sorted(valid_items, key=_patch_rank, reverse=True)
-        chosen: List[Dict[str, Any]] = []
-        seen_titles = set()
-        # Keep top patch-relevant items plus newest headline if distinct
-        for candidate in ranked_patches[:2] + by_date_desc[:2]:
-            key = clean_snippet(str(candidate.get("title") or ""), 90).lower()
-            if key and key not in seen_titles:
-                seen_titles.add(key)
-                chosen.append(candidate)
-            if len(chosen) >= 3:
-                break
-        selected = sorted(chosen, key=lambda it: float(it.get("date") or 0), reverse=True)
-        top_item = ranked_patches[0]
-    else:
+    if not prioritize_patches:
         selected = by_date_desc[:2]
-        top_item = selected[0] if selected else None
+        return (selected, selected[0] if selected else None, newest_ts)
 
+    def _patch_rank(item: Dict[str, Any]) -> Tuple[int, float]:
+        tags = [str(t).lower() for t in (item.get("tags") or [])]
+        title = clean_snippet(str(item.get("title") or ""), 120)
+        ts = float(item.get("date") or 0)
+        score = (20 if "patchnotes" in tags else 0) + (15 if _PATCH_TITLE_RE.search(title) else 0)
+        if newest_ts > 0 and ts > 0 and (newest_ts - ts) > 60 * 86400:
+            score -= 25
+        return (score, ts)
+
+    ranked_patches = sorted(valid_items, key=_patch_rank, reverse=True)
+    chosen: List[Dict[str, Any]] = []
+    seen_titles = set()
+    for candidate in ranked_patches[:2] + by_date_desc[:2]:
+        key = clean_snippet(str(candidate.get("title") or ""), 90).lower()
+        if key and key not in seen_titles:
+            seen_titles.add(key)
+            chosen.append(candidate)
+        if len(chosen) >= 3:
+            break
+    selected = sorted(chosen, key=lambda it: float(it.get("date") or 0), reverse=True)
+    return (selected, ranked_patches[0], newest_ts)
+
+
+def _format_news_block(
+    selected: List[Dict[str, Any]],
+    top_item: Optional[Dict[str, Any]],
+    newest_ts: float,
+    question: str,
+) -> Optional[str]:
     header = "Steam News:"
     if newest_ts > 0:
         age_days = max(0, int((time.time() - newest_ts) // 86400))
-        header = (
-            "Steam News (latest post today):"
-            if age_days == 0
-            else f"Steam News (latest post {age_days}d ago):"
-        )
+        header = "Steam News (latest post today):" if age_days == 0 else f"Steam News (latest post {age_days}d ago):"
 
     lines: List[str] = []
     for item in selected:
         title = clean_snippet(str(item.get("title") or ""), 90)
         raw_body = str(item.get("contents") or "")
-        if item is top_item:
-            excerpt = extract_relevant_news_excerpt(raw_body, question=question, max_len=580)
-        else:
-            excerpt = clean_snippet(raw_body, 240)
+        excerpt = (
+            extract_relevant_news_excerpt(raw_body, question=question, max_len=580)
+            if item is top_item
+            else clean_snippet(raw_body, 240)
+        )
         ts = item.get("date")
-        date_str = ""
-        if isinstance(ts, (int, float)) and ts > 0:
-            date_str = datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+        date_str = (
+            datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+            if isinstance(ts, (int, float)) and ts > 0
+            else ""
+        )
         if title:
             prefix = f"[{date_str}] " if date_str else ""
             lines.append(f"- {prefix}{title}" + (f": {excerpt}" if excerpt else ""))
     return (header + "\n" + "\n".join(lines)) if lines else None
+
+
+def fetch_steam_news(
+    app_id: int,
+    fetch_fn=_fetch_json_sync,
+    prioritize_patches: bool = True,
+    question: str = "",
+) -> Optional[str]:
+    """Return official Steam news/patch announcements with query-aware section windowing."""
+    if app_id <= 0:
+        return None
+    valid_items = _fetch_merged_news_items(app_id, fetch_fn)
+    if not valid_items:
+        return None
+    selected, top_item, newest_ts = _select_news_items(valid_items, prioritize_patches)
+    return _format_news_block(selected, top_item, newest_ts, question)
 
 
 def fetch_steam_store_details(app_id: int, fetch_fn=_fetch_json_sync) -> Optional[str]:

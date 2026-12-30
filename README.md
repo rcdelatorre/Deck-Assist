@@ -45,7 +45,7 @@ It automatically understands **what game you are playing**, reads **SteamOS hard
 - **Game & Hardware Context Awareness**: Detects running Steam games, non-Steam shortcuts, Proton runtime, achievements, playtime, FPS cap, battery percentage, and APU temperature.
 - **Spoiler Guard**: Choose **Strict (No Spoilers)**, **Balanced**, or **Full Walkthrough** so you never get late-game story or boss spoilers unless you want them.
 - **Assistant Styles**: Switch between **Concise HUD** (3-second callouts), **Tactical**, **Step-by-Step**, **Build & Numbers**, **Beginner Coach**, **Deck & Controls**, and **Lore & Secrets**.
-- **Phone QR-Code Wi-Fi Setup**: Steam Gaming Mode's built-in browser blocks provider API key consoles. Deck Assist spins up a temporary local Wi-Fi web page with a QR code so you can paste any provider key from your phone or PC in seconds.
+- **Phone QR-Code Wi-Fi Setup**: Steam Gaming Mode's built-in browser blocks provider API key consoles. Deck Assist spins up a temporary PIN-locked local Wi-Fi web page (plain HTTP on trusted local Wi-Fi only, auto-closing after 5 minutes) with a QR code so you can paste any provider key from your phone or PC in seconds.
 - **100% Controller Friendly**: Smart D-Pad and joystick auto-centering keeps every control—including the bottom `Detected Steam Context` card and long reading responses—comfortably visible above SteamOS's persistent bottom bar.
 - **Zero Python Dependencies**: Runs completely on SteamOS's built-in Python 3.11 standard library—no extra `pip` installs or fragile native wheels.
 
@@ -227,7 +227,7 @@ See [docs/PRIVACY_AND_SECURITY.md](./docs/PRIVACY_AND_SECURITY.md) for full deta
   - `screen_vision.py` — 4-tier compositor capture (`kmsgrab`, PipeWire GStreamer, Wayland `grim`, X11), black-frame rejection, and visual-intent gating.
   - `audio_dsp.py` — PCM16 WAV framing, silence trimming, speech gate, gain scaling, and PipeWire/Pulse environment resolution.
   - `wifi_key_server.py` & `qr_encoder.py` — Ephemeral PIN-locked LAN key receiver (supporting any configured provider) and pure-Python ISO/IEC 18004 QR generator.
-- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_entity_extraction.py`, `test_gemini_client.py`, `test_openai_compat.py`, `test_live_gaming_apis.py`, `test_open_web_apis.py`, `test_provider_routing.py`, `test_public_http_and_config.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_sse_parsers.py`, `test_steam_context.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
+- **Automated Tests (`tests/`)**: Zero-dependency Python `unittest` suite (`test_audio_dsp.py`, `test_entity_extraction.py`, `test_gemini_client.py`, `test_http_pool.py`, `test_live_gaming_apis.py`, `test_live_ws.py`, `test_main.py`, `test_native_capture.py`, `test_openai_compat.py`, `test_open_web_apis.py`, `test_prompting.py`, `test_provider_routing.py`, `test_public_http_and_config.py`, `test_qa_pipeline.py`, `test_qr_encoder.py`, `test_screen_vision.py`, `test_search_grounding.py`, `test_settings_store.py`, `test_sse_parsers.py`, `test_steam_context.py`, `test_stt_pipeline.py`, `test_voice_assist_runner.py`, `test_voice_session.py`, `test_wifi_key_server.py`).
 
 ---
 

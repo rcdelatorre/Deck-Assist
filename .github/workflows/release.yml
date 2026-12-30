@@ -30,7 +30,7 @@ jobs:
       - name: Run Python backend unit tests
         run: |
           if [ -d tests ]; then
-            python -m unittest discover -s tests -v
+            env -u GEMINI_API_KEY -u OPENROUTER_API_KEY python -m unittest discover -s tests -v
           fi
 
       - name: Validate plugin.json for Decky Store rules

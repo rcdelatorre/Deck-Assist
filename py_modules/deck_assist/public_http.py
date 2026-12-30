@@ -22,7 +22,7 @@ _CACHE_MAX_ENTRIES = 64
 _DEFAULT_TIMEOUT_SEC = 2.4
 _MAX_RESPONSE_BYTES = 256 * 1024
 
-_USER_AGENT = "DeckAssist/1.1.1 (+https://github.com/rcdelatorre/Deck-Assist)"
+_USER_AGENT = "DeckAssist/1.1.2 (+https://github.com/rcdelatorre/Deck-Assist)"
 
 _HTML_TAG_RE = re.compile(r"<[^>]{1,200}>")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -209,21 +209,51 @@ def fetch_allowlisted_json(
         return stale_fallback
 
 
+_TIMED_OUT_FUTURES_LOCK = threading.Lock()
+_TIMED_OUT_FUTURES_TOTAL = 0
+
+
+def get_timed_out_futures_count() -> int:
+    """Return cumulative count of public HTTP worker futures that exceeded their deadline."""
+    with _TIMED_OUT_FUTURES_LOCK:
+        return _TIMED_OUT_FUTURES_TOTAL
+
+
 def collect_futures_with_deadline(
     tasks: Sequence[Tuple[str, Future]],
     timeout_sec: float,
+    logger: Any = None,
 ) -> List[Tuple[str, Any]]:
     """Wait once across all futures up to timeout_sec and return non-None results in input order."""
+    global _TIMED_OUT_FUTURES_TOTAL
     if not tasks:
         return []
-    done, _ = futures_wait([fut for _, fut in tasks], timeout=max(0.05, timeout_sec))
+    done, not_done = futures_wait([fut for _, fut in tasks], timeout=max(0.05, timeout_sec))
+    if not_done:
+        timed_out_labels = [label for label, fut in tasks if fut in not_done]
+        for fut in not_done:
+            fut.cancel()
+        with _TIMED_OUT_FUTURES_LOCK:
+            _TIMED_OUT_FUTURES_TOTAL += len(not_done)
+        if logger is not None and hasattr(logger, "debug"):
+            try:
+                logger.debug(
+                    f"Public HTTP futures exceeded {timeout_sec:.2f}s deadline: {', '.join(timed_out_labels)}"
+                )
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
     results: List[Tuple[str, Any]] = []
     for label, fut in tasks:
         if fut not in done:
             continue
         try:
             res = fut.result()
-        except Exception:
+        except Exception as exc:
+            if logger is not None and hasattr(logger, "debug"):
+                try:
+                    logger.debug(f"Public HTTP future '{label}' failed: {exc}")
+                except (AttributeError, OSError, TypeError, ValueError):
+                    pass
             res = None
         if res:
             results.append((label, res))

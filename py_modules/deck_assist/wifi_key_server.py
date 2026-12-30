@@ -8,7 +8,7 @@ import secrets
 import socket
 import time
 import urllib.parse
-from typing import Awaitable, Callable, Dict, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 from .config_loader import get_provider_spec, normalize_provider_id
 from .qr_encoder import encode_qr_rows
@@ -70,7 +70,7 @@ class WifiKeyReceiver:
         if self._logger is not None and hasattr(self._logger, "debug"):
             try:
                 self._logger.debug(message)
-            except Exception:
+            except (AttributeError, OSError, TypeError, ValueError):
                 pass
 
     def _schedule_stop(self) -> None:
@@ -234,13 +234,38 @@ class WifiKeyReceiver:
             return True
         return False
 
-    def _render_setup_page(self, nonce: str) -> str:
-        spec = get_provider_spec(self._provider)
-        label = html.escape(str(spec.get("label") or "Google Gemini"))
-        short_label = html.escape(str(spec.get("shortLabel") or "Gemini"))
-        model_display = html.escape(str(spec.get("modelDisplay") or ""))
-        free_note = html.escape(str(spec.get("freeTierNote") or ""))
-        placeholder = html.escape(str(spec.get("placeholder") or "Paste API key"), quote=True)
+    _SETUP_CSS = (
+        "body{font-family:system-ui,sans-serif;background:#0b0f17;color:#e2e8f0;margin:0;padding:20px}"
+        ".card{max-width:460px;margin:20px auto;background:#131924;border:1px solid #334155;border-radius:14px;padding:20px}"
+        "h1{font-size:18px;margin:0 0 6px;color:#fff}.meta{font-size:12px;color:#7dd3fc;margin:0 0 12px}"
+        "p,li{font-size:13px;color:#94a3b8;line-height:1.5}a{color:#38bdf8}"
+        "label{display:block;font-size:12px;color:#94a3b8;margin-top:8px}"
+        "input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #475569;background:#090d16;color:#fff;font-family:monospace;font-size:14px;margin:6px 0 10px}"
+        "button{width:100%;padding:12px;border-radius:8px;border:0;background:#38bdf8;color:#090d16;font-weight:700;font-size:14px;cursor:pointer}"
+        ".msg{margin-top:12px;font-size:13px;padding:10px;border-radius:8px;display:none}"
+        ".ok{background:#064e3b;color:#6ee7b7}.err{background:#4c0519;color:#fda4af}.hidden{display:none}"
+    )
+
+    _SETUP_SCRIPT = (
+        "(()=>{const h=new URLSearchParams(window.location.hash.replace(/^#/,''));"
+        "const q=new URLSearchParams(window.location.search);"
+        "const initPin=(h.get('pin')||q.get('pin')||'').trim();"
+        "const pEl=document.getElementById('p'),pRow=document.getElementById('pin-row');"
+        "if(initPin){pEl.value=initPin;pRow.classList.add('hidden');"
+        "if(window.history&&window.history.replaceState){window.history.replaceState(null,'','/');}}"
+        "document.getElementById('f').addEventListener('submit',async(e)=>{"
+        "e.preventDefault();const b=document.getElementById('b'),m=document.getElementById('m');"
+        "const pin=pEl.value.trim(),k=document.getElementById('k').value.trim();"
+        "b.disabled=true;b.textContent='Verifying...';m.style.display='none';m.className='msg';"
+        "try{const r=await fetch('/save',{method:'POST',headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({pin,api_key:k})});const d=await r.json();m.style.display='block';"
+        "if(r.ok&&d.ok){m.className='msg ok';m.textContent='Saved and verified on Steam Deck ('+(d.key_masked||'Active')+'). You can close this tab.';}"
+        "else{m.className='msg err';m.textContent=d.error||'Verification failed.';}}"
+        "catch(err){m.style.display='block';m.className='msg err';m.textContent='Unable to reach Steam Deck over local Wi-Fi.';}"
+        "finally{b.disabled=false;b.textContent='Verify & Save to Steam Deck';}});})();"
+    )
+
+    def _build_setup_steps(self, spec: Dict[str, Any], short_label: str) -> Tuple[str, str]:
         docs_url = html.escape(str(spec.get("docsUrl") or ""), quote=True)
         docs_label = html.escape(str(spec.get("docsLabel") or docs_url))
         alt_docs_url = html.escape(str(spec.get("altDocsUrl") or ""), quote=True)
@@ -260,74 +285,47 @@ class WifiKeyReceiver:
                 f"(pick your project &rarr; click <b>Show key</b>{enable_clause}), "
                 f"or create a new free key at <a href='{docs_url}' target='_blank' rel='noopener'>{docs_label}</a>."
             )
-            step_two = f"Copy your <code>{prefix}...</code> Gemini key and paste it below."
-        else:
-            setup_text = html.escape(str(spec.get("setupInstructions") or ""))
-            alt_clause = (
-                f" (then <a href='{alt_docs_url}' target='_blank' rel='noopener'>{alt_docs_label or alt_docs_url}</a>)"
-                if alt_docs_url
-                else ""
-            )
-            step_one = f"{setup_text} Open <a href='{docs_url}' target='_blank' rel='noopener'>{docs_label}</a>{alt_clause}."
-            step_two = (
-                f"Copy your <code>{prefix}...</code> {short_label} key and paste it below."
-                if prefix
-                else f"Copy your {short_label} API key and paste it below."
-            )
+            return (step_one, f"Copy your <code>{prefix}...</code> Gemini key and paste it below.")
 
-        return f"""<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Deck Assist — {label} Key Setup</title>
-<style nonce='{nonce}'>body{{font-family:system-ui,sans-serif;background:#0b0f17;color:#e2e8f0;margin:0;padding:20px}}.card{{max-width:460px;margin:20px auto;background:#131924;border:1px solid #334155;border-radius:14px;padding:20px}}h1{{font-size:18px;margin:0 0 6px;color:#fff}}.meta{{font-size:12px;color:#7dd3fc;margin:0 0 12px}}p,li{{font-size:13px;color:#94a3b8;line-height:1.5}}a{{color:#38bdf8}}label{{display:block;font-size:12px;color:#94a3b8;margin-top:8px}}input{{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #475569;background:#090d16;color:#fff;font-family:monospace;font-size:14px;margin:6px 0 10px}}button{{width:100%;padding:12px;border-radius:8px;border:0;background:#38bdf8;color:#090d16;font-weight:700;font-size:14px;cursor:pointer}}.msg{{margin-top:12px;font-size:13px;padding:10px;border-radius:8px;display:none}}.ok{{background:#064e3b;color:#6ee7b7}}.err{{background:#4c0519;color:#fda4af}}.hidden{{display:none}}</style></head>
-<body><div class='card'><h1>Send {label} API Key to Steam Deck</h1>
-<div class='meta'>{model_display} &middot; {free_note}</div>
-<p>Create your free key on this device (avoiding Steam Deck Gaming Mode's browser):</p>
-<ol><li>{step_one}</li><li>{step_two}</li></ol>
-<form id='f'>
-<div id='pin-row'><label for='p'>6-digit PIN from Steam Deck</label><input id='p' name='pin' type='text' inputmode='numeric' pattern='[0-9]{{6}}' placeholder='Enter 6-digit PIN' autocomplete='off' required></div>
-<label for='k'>{short_label} API Key</label>
-<input id='k' name='api_key' type='password' placeholder='Paste {placeholder} {short_label} API key' autocomplete='off' required>
-<button id='b' type='submit'>Verify &amp; Save to Steam Deck</button>
-</form>
-<div id='m' class='msg'></div></div>
-<script nonce='{nonce}'>
-(() => {{
-  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-  const queryParams = new URLSearchParams(window.location.search);
-  const initialPin = (hashParams.get('pin') || queryParams.get('pin') || '').trim();
-  const pinInput = document.getElementById('p');
-  const pinRow = document.getElementById('pin-row');
-  if (initialPin) {{
-    pinInput.value = initialPin;
-    pinRow.classList.add('hidden');
-    if (window.history && window.history.replaceState) {{
-      window.history.replaceState(null, '', '/');
-    }}
-  }}
-  document.getElementById('f').addEventListener('submit', async (e) => {{
-    e.preventDefault();
-    const b = document.getElementById('b'), m = document.getElementById('m');
-    const pin = pinInput.value.trim();
-    const k = document.getElementById('k').value.trim();
-    b.disabled = true; b.textContent = 'Verifying...'; m.style.display = 'none'; m.className = 'msg';
-    try {{
-      const r = await fetch('/save', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify({{ pin, api_key: k }}) }});
-      const d = await r.json();
-      m.style.display = 'block';
-      if (r.ok && d.ok) {{
-        m.className = 'msg ok';
-        m.textContent = 'Saved and verified on Steam Deck (' + (d.key_masked || 'Active') + '). You can close this tab.';
-      }} else {{
-        m.className = 'msg err';
-        m.textContent = d.error || 'Verification failed.';
-      }}
-    }} catch (err) {{
-      m.style.display = 'block'; m.className = 'msg err';
-      m.textContent = 'Unable to reach Steam Deck over local Wi-Fi.';
-    }} finally {{
-      b.disabled = false; b.textContent = 'Verify & Save to Steam Deck';
-    }}
-  }});
-}})();
-</script></body></html>"""
+        setup_text = html.escape(str(spec.get("setupInstructions") or ""))
+        alt_clause = (
+            f" (then <a href='{alt_docs_url}' target='_blank' rel='noopener'>{alt_docs_label or alt_docs_url}</a>)"
+            if alt_docs_url
+            else ""
+        )
+        step_one = f"{setup_text} Open <a href='{docs_url}' target='_blank' rel='noopener'>{docs_label}</a>{alt_clause}."
+        step_two = (
+            f"Copy your <code>{prefix}...</code> {short_label} key and paste it below."
+            if prefix
+            else f"Copy your {short_label} API key and paste it below."
+        )
+        return (step_one, step_two)
+
+    def _render_setup_page(self, nonce: str) -> str:
+        spec = get_provider_spec(self._provider)
+        label = html.escape(str(spec.get("label") or "Google Gemini"))
+        short_label = html.escape(str(spec.get("shortLabel") or "Gemini"))
+        model_display = html.escape(str(spec.get("modelDisplay") or ""))
+        free_note = html.escape(str(spec.get("freeTierNote") or ""))
+        placeholder = html.escape(str(spec.get("placeholder") or "Paste API key"), quote=True)
+        step_one, step_two = self._build_setup_steps(spec, short_label)
+        return (
+            f"<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>Deck Assist — {label} Key Setup</title>"
+            f"<style nonce='{nonce}'>{self._SETUP_CSS}</style></head>"
+            f"<body><div class='card'><h1>Send {label} API Key to Steam Deck</h1>"
+            f"<div class='meta'>{model_display} &middot; {free_note}</div>"
+            f"<p>Create your free key on this device (avoiding Steam Deck Gaming Mode's browser):</p>"
+            f"<ol><li>{step_one}</li><li>{step_two}</li></ol>"
+            f"<form id='f'>"
+            f"<div id='pin-row'><label for='p'>6-digit PIN from Steam Deck</label>"
+            f"<input id='p' name='pin' type='text' inputmode='numeric' pattern='[0-9]{{6}}' placeholder='Enter 6-digit PIN' autocomplete='off' required></div>"
+            f"<label for='k'>{short_label} API Key</label>"
+            f"<input id='k' name='api_key' type='password' placeholder='Paste {placeholder} {short_label} API key' autocomplete='off' required>"
+            f"<button id='b' type='submit'>Verify &amp; Save to Steam Deck</button></form>"
+            f"<div id='m' class='msg'></div></div>"
+            f"<script nonce='{nonce}'>{self._SETUP_SCRIPT}</script></body></html>"
+        )
 
     async def _handle_get_setup(self, writer, q_pin: str) -> None:
         if q_pin and (not self._pin or not hmac.compare_digest(q_pin, self._pin)):
@@ -350,6 +348,35 @@ class WifiKeyReceiver:
             csp_nonce=nonce,
         )
 
+    async def _read_save_payload(
+        self,
+        reader,
+        writer,
+        headers: Dict[str, str],
+        host_hdr: str,
+    ) -> Optional[Dict[str, Any]]:
+        if not self._is_allowed_origin(headers.get("origin", ""), host_hdr):
+            await self._send_response(writer, 403, "Forbidden", "application/json", json.dumps({"ok": False, "error": "Invalid request origin."}))
+            return None
+        if "application/json" not in headers.get("content-type", "").lower():
+            await self._send_response(writer, 415, "Unsupported Media Type", "application/json", json.dumps({"ok": False, "error": "Expected application/json payload."}))
+            return None
+        try:
+            content_len = int(headers.get("content-length", ""))
+        except ValueError:
+            await self._send_response(writer, 400, "Bad Request", "application/json", json.dumps({"ok": False, "error": "Invalid Content-Length header."}))
+            return None
+        if content_len <= 0 or content_len > 2048:
+            await self._send_response(writer, 413, "Payload Too Large", "application/json", json.dumps({"ok": False, "error": "Invalid request size."}))
+            return None
+        body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=5.0)
+        try:
+            payload = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+        except (json.JSONDecodeError, ValueError, TypeError):
+            await self._send_response(writer, 400, "Bad Request", "application/json", json.dumps({"ok": False, "error": "Invalid JSON payload."}))
+            return None
+        return payload if isinstance(payload, dict) else {}
+
     async def _handle_post_save(
         self,
         reader,
@@ -358,76 +385,15 @@ class WifiKeyReceiver:
         host_hdr: str,
         q_pin: str,
     ) -> None:
-        if not self._is_allowed_origin(headers.get("origin", ""), host_hdr):
-            await self._send_response(
-                writer,
-                403,
-                "Forbidden",
-                "application/json",
-                json.dumps({"ok": False, "error": "Invalid request origin."}),
-            )
+        payload = await self._read_save_payload(reader, writer, headers, host_hdr)
+        if payload is None:
             return
 
-        if "application/json" not in headers.get("content-type", "").lower():
-            await self._send_response(
-                writer,
-                415,
-                "Unsupported Media Type",
-                "application/json",
-                json.dumps({"ok": False, "error": "Expected application/json payload."}),
-            )
-            return
-
-        try:
-            content_len = int(headers.get("content-length", ""))
-        except ValueError:
-            await self._send_response(
-                writer,
-                400,
-                "Bad Request",
-                "application/json",
-                json.dumps({"ok": False, "error": "Invalid Content-Length header."}),
-            )
-            return
-
-        if content_len <= 0 or content_len > 2048:
-            await self._send_response(
-                writer,
-                413,
-                "Payload Too Large",
-                "application/json",
-                json.dumps({"ok": False, "error": "Invalid request size."}),
-            )
-            return
-
-        body_bytes = await asyncio.wait_for(reader.readexactly(content_len), timeout=5.0)
-        try:
-            payload = json.loads(body_bytes.decode("utf-8", errors="ignore"))
-        except (json.JSONDecodeError, ValueError, TypeError):
-            await self._send_response(
-                writer,
-                400,
-                "Bad Request",
-                "application/json",
-                json.dumps({"ok": False, "error": "Invalid JSON payload."}),
-            )
-            return
-
-        pin_val = q_pin
-        key_val = ""
-        if isinstance(payload, dict):
-            pin_val = str(payload.get("pin") or pin_val).strip()
-            key_val = str(payload.get("api_key") or "").strip()
-
+        pin_val = str(payload.get("pin") or q_pin).strip()
+        key_val = str(payload.get("api_key") or "").strip()
         if not self._pin or not hmac.compare_digest(pin_val, self._pin):
             await self._record_invalid_pin()
-            await self._send_response(
-                writer,
-                403,
-                "Forbidden",
-                "application/json",
-                json.dumps({"ok": False, "error": "Invalid session PIN."}),
-            )
+            await self._send_response(writer, 403, "Forbidden", "application/json", json.dumps({"ok": False, "error": "Invalid session PIN."}))
             return
 
         res = await self._save_and_verify(key_val, self._provider)

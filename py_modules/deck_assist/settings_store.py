@@ -130,7 +130,7 @@ class SettingsStore:
         if self._logger is not None and hasattr(self._logger, "warning"):
             try:
                 self._logger.warning(message)
-            except Exception:
+            except (AttributeError, OSError, TypeError, ValueError):
                 pass
 
     def _tighten_mode(self, path: str, mode: int, label: str) -> None:
@@ -159,13 +159,9 @@ class SettingsStore:
                 val = str(raw_map.get(pid) or "").strip()
                 if val:
                     clean_map[pid] = val
-        legacy_gemini = str(self.data.get("gemini_api_key") or "").strip()
+        legacy_gemini = str(self.data.pop("gemini_api_key", "") or "").strip()
         if legacy_gemini and "gemini" not in clean_map:
             clean_map["gemini"] = legacy_gemini
-        if "gemini" in clean_map:
-            self.data["gemini_api_key"] = clean_map["gemini"]
-        else:
-            self.data.pop("gemini_api_key", None)
         self.data["provider_keys"] = clean_map
         return clean_map
 
@@ -186,12 +182,9 @@ class SettingsStore:
             keys_map = self._sync_provider_keys_map()
             if clean:
                 keys_map[pid] = clean
-                if pid == "gemini":
-                    self.data["gemini_api_key"] = clean
             else:
                 keys_map.pop(pid, None)
-                if pid == "gemini":
-                    self.data.pop("gemini_api_key", None)
+            self.data.pop("gemini_api_key", None)
             self.data["provider_keys"] = keys_map
         return self.mask_secret(clean)
 
@@ -200,8 +193,7 @@ class SettingsStore:
         with self._lock:
             keys_map = self._sync_provider_keys_map()
             keys_map.pop(pid, None)
-            if pid == "gemini":
-                self.data.pop("gemini_api_key", None)
+            self.data.pop("gemini_api_key", None)
             self.data["provider_keys"] = keys_map
             if self.get_active_answer_provider() == pid and pid != "gemini":
                 self.data["active_answer_provider"] = "gemini"

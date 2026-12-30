@@ -62,6 +62,25 @@ export function VoiceControlSection({
         </PanelSectionRow>
       )}
 
+      {voiceState === "idle" && Boolean(responseError) && !canRetryLastVoice && (
+        <PanelSectionRow>
+          <div
+            style={{
+              width: "100%",
+              boxSizing: "border-box",
+              fontSize: 11,
+              lineHeight: 1.4,
+              color: "#94A3B8",
+              padding: "2px 4px 4px",
+            }}
+          >
+            {hasApiKey
+              ? "Press Ask Deck Assist by Voice to try again, or verify your key in AI Setup below."
+              : "Add a Gemini Voice key in AI Setup below to start asking questions."}
+          </div>
+        </PanelSectionRow>
+      )}
+
       <PanelSectionRow>
         <ResponseCard {...responseProps} />
       </PanelSectionRow>

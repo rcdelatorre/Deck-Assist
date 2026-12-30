@@ -16,7 +16,9 @@ export function getScrollParent(el: HTMLElement | null): HTMLElement | null {
           fallbackScrollable = cur;
         }
       }
-    } catch {}
+    } catch {
+      // Detached or restricted nodes may throw in getComputedStyle.
+    }
     cur = cur.parentElement;
   }
   return fallbackScrollable;

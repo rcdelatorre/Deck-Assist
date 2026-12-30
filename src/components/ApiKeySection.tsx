@@ -9,6 +9,63 @@ import {
 } from "../types";
 import { QrCodeSvg } from "./Icons";
 
+const STYLES = {
+  qrCard: {
+    width: "100%",
+    boxSizing: "border-box",
+    background: "rgba(13, 20, 32, 0.96)",
+    border: "1px solid rgba(56, 189, 248, 0.35)",
+    borderRadius: 10,
+    padding: "12px",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 10,
+    textAlign: "center",
+  },
+  qrFrame: {
+    background: "#FFFFFF",
+    padding: 9,
+    borderRadius: 8,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  urlBox: {
+    boxSizing: "border-box",
+    background: "#070B12",
+    border: "1px solid rgba(148, 163, 184, 0.22)",
+    borderRadius: 6,
+    padding: "8px 10px",
+    fontFamily: "monospace",
+    fontSize: 11,
+    color: "#F8FAFC",
+    wordBreak: "break-all",
+  },
+  infoCard: {
+    width: "100%",
+    boxSizing: "border-box",
+    padding: "9px 11px",
+    borderRadius: 8,
+    background: "rgba(15, 23, 42, 0.72)",
+    border: "1px solid rgba(148, 163, 184, 0.20)",
+    fontSize: 11,
+    lineHeight: 1.48,
+    color: "#E2E8F0",
+  },
+  statusCard: {
+    width: "100%",
+    boxSizing: "border-box",
+    padding: "8px 10px",
+    borderRadius: 8,
+    background: "rgba(15, 23, 42, 0.72)",
+    border: "1px solid rgba(148, 163, 184, 0.20)",
+    fontSize: 11,
+    lineHeight: 1.45,
+    color: "#E2E8F0",
+  },
+} satisfies Record<string, React.CSSProperties>;
+
 export interface ApiKeySectionProps {
   hasGeminiKey: boolean;
   geminiKeyMasked?: string;
@@ -38,37 +95,13 @@ function QrReceiverCard({
   return (
     <PanelSectionRow>
       <div style={{ width: "100%", paddingTop: 12, paddingBottom: 12 }}>
-        <div
-          ref={cardRef}
-          style={{
-            width: "100%",
-            boxSizing: "border-box",
-            background: "rgba(13, 20, 32, 0.96)",
-            border: "1px solid rgba(56, 189, 248, 0.35)",
-            borderRadius: 10,
-            padding: "12px",
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: 10,
-            textAlign: "center",
-          }}
-        >
+        <div ref={cardRef} style={STYLES.qrCard}>
           <div style={{ color: "#7DD3FC", fontWeight: 700, fontSize: 11.5 }}>
             Scan QR Code or Type URL (Same Wi-Fi)
           </div>
 
           {wifiInfo.qr_rows && wifiInfo.qr_rows.length > 0 && (
-            <div
-              style={{
-                background: "#FFFFFF",
-                padding: 9,
-                borderRadius: 8,
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
+            <div style={STYLES.qrFrame}>
               <QrCodeSvg rows={wifiInfo.qr_rows} size={138} />
             </div>
           )}
@@ -77,25 +110,13 @@ function QrReceiverCard({
             <div style={{ fontSize: 11, color: "#94A3B8", marginBottom: 5 }}>
               Or open this URL in your phone/PC browser:
             </div>
-            <div
-              style={{
-                boxSizing: "border-box",
-                background: "#070B12",
-                border: "1px solid rgba(148, 163, 184, 0.22)",
-                borderRadius: 6,
-                padding: "8px 10px",
-                fontFamily: "monospace",
-                fontSize: 11,
-                color: "#F8FAFC",
-                wordBreak: "break-all",
-              }}
-            >
+            <div style={STYLES.urlBox}>
               {wifiInfo.url}
             </div>
           </div>
 
           <div style={{ fontSize: 11, color: "#94A3B8" }}>
-            Auto-closes after saving (5m timeout)
+            Plain HTTP · Trusted local Wi-Fi only · Auto-closes (5m)
           </div>
         </div>
       </div>
@@ -315,26 +336,8 @@ export function ApiKeySection({
       {showForm && (
         <>
           <PanelSectionRow>
-            <div
-              style={{
-                width: "100%",
-                paddingTop: activeHasKey ? 12 : 4,
-                paddingBottom: 10,
-              }}
-            >
-              <div
-                style={{
-                  width: "100%",
-                  boxSizing: "border-box",
-                  padding: "9px 11px",
-                  borderRadius: 8,
-                  background: "rgba(15, 23, 42, 0.72)",
-                  border: "1px solid rgba(148, 163, 184, 0.20)",
-                  fontSize: 11,
-                  lineHeight: 1.48,
-                  color: "#E2E8F0",
-                }}
-              >
+            <div style={{ width: "100%", paddingTop: activeHasKey ? 12 : 4, paddingBottom: 10 }}>
+              <div style={STYLES.infoCard}>
                 <div>{activeSpec.setupInstructions}</div>
                 <div style={{ marginTop: 5, fontSize: 11, color: "#7DD3FC" }}>
                   Setup link: {activeSpec.docsLabel}
@@ -388,19 +391,7 @@ export function ApiKeySection({
       {statusMessage && (
         <PanelSectionRow>
           <div style={{ width: "100%", paddingTop: 12, paddingBottom: 10 }}>
-            <div
-              style={{
-                width: "100%",
-                boxSizing: "border-box",
-                padding: "8px 10px",
-                borderRadius: 8,
-                background: "rgba(15, 23, 42, 0.72)",
-                border: "1px solid rgba(148, 163, 184, 0.20)",
-                fontSize: 11,
-                lineHeight: 1.45,
-                color: "#E2E8F0",
-              }}
-            >
+            <div style={STYLES.statusCard}>
               {statusMessage}
             </div>
           </div>

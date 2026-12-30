@@ -157,8 +157,9 @@ class PooledHttpsTransport:
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except (OSError, http.client.HTTPException):
+                # Best-effort socket teardown during connection pool cleanup.
+                return
 
     @staticmethod
     def _is_conn_alive(conn: Optional[http.client.HTTPSConnection]) -> bool:
@@ -288,6 +289,121 @@ class PooledHttpsTransport:
     ) -> None:
         flush_gemini_sse_event(event_lines, text_parts, state)
 
+    @staticmethod
+    def _is_immediate_drop(exc: BaseException) -> bool:
+        return isinstance(
+            exc, (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)
+        )
+
+    def _read_sse_stream(
+        self,
+        conn: _FastHTTPSConnection,
+        resp: http.client.HTTPResponse,
+        flush_fn: Any,
+        sse_state: Dict[str, Any],
+        first_byte_timeout_sec: float,
+        total_deadline: float,
+        abort_event: Optional[threading.Event],
+        label: str,
+    ) -> Tuple[List[str], bool]:
+        raw_buf = bytearray()
+        event_lines: List[str] = []
+        text_parts: List[str] = []
+        saw_any_response_bytes = False
+
+        while True:
+            if abort_event is not None and abort_event.is_set():
+                self._close_conn_quiet(conn)
+                raise RuntimeError("Aborted: request superseded")
+
+            rem = total_deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError(f"{label} response stream timed out")
+
+            chunk_timeout = min(
+                max(1.0, float(first_byte_timeout_sec))
+                if not sse_state["saw_event"]
+                else min(8.5, max(2.0, float(first_byte_timeout_sec))),
+                max(0.5, rem),
+            )
+            if conn.sock is not None:
+                conn.sock.settimeout(chunk_timeout)
+
+            chunk = resp.read1(8192)
+            if not chunk:
+                break
+            saw_any_response_bytes = True
+            raw_buf.extend(chunk)
+
+            while True:
+                nl = raw_buf.find(b"\n")
+                if nl < 0:
+                    break
+                line = bytes(raw_buf[:nl]).rstrip(b"\r").decode("utf-8", errors="replace")
+                del raw_buf[: nl + 1]
+                if line == "":
+                    flush_fn(event_lines, text_parts, sse_state)
+                elif line.startswith("data:"):
+                    event_lines.append(line[5:].lstrip())
+
+        if raw_buf:
+            tail_line = bytes(raw_buf).rstrip(b"\r").decode("utf-8", errors="replace")
+            if tail_line.startswith("data:"):
+                event_lines.append(tail_line[5:].lstrip())
+        flush_fn(event_lines, text_parts, sse_state)
+
+        if resp.isclosed():
+            self.release(conn)
+        else:
+            self._close_conn_quiet(conn)
+        return (text_parts, saw_any_response_bytes)
+
+    def _execute_keepalive_post(
+        self,
+        *,
+        path: str,
+        body_bytes: bytes,
+        headers: Dict[str, str],
+        provider_label: str,
+        first_byte_timeout_sec: float,
+        stream_cap_sec: float,
+        min_deadline_sec: float,
+        abort_event: Optional[threading.Event],
+        handle_response_fn: Any,
+    ) -> Any:
+        started_at = time.monotonic()
+        total_deadline = started_at + max(float(stream_cap_sec), float(first_byte_timeout_sec), min_deadline_sec)
+
+        for attempt in range(2):
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("Aborted: request superseded")
+            remaining_total = total_deadline - time.monotonic()
+            if remaining_total <= 0.4:
+                raise TimeoutError(f"{provider_label} request timed out")
+            per_io_timeout = min(max(1.0, float(first_byte_timeout_sec)), remaining_total)
+            conn: Optional[_FastHTTPSConnection] = None
+            used_pooled = False
+            saw_any_response_bytes = False
+            try:
+                conn, used_pooled = self.acquire(
+                    per_io_timeout,
+                    connect_timeout_sec=min(3.5, max(1.0, remaining_total * 0.5)),
+                    force_fresh=(attempt > 0),
+                )
+                if conn.sock is not None:
+                    conn.sock.settimeout(per_io_timeout)
+                conn.request("POST", path, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+                result, saw_any_response_bytes = handle_response_fn(conn, resp, total_deadline)
+                return result
+            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
+                self._close_conn_quiet(conn)
+                if attempt == 0 and not saw_any_response_bytes and (used_pooled or self._is_immediate_drop(exc)):
+                    if (total_deadline - time.monotonic()) > 1.5:
+                        continue
+                raise
+        raise RuntimeError(f"{provider_label} HTTPS keep-alive request failed")
+
     def post_request_with_meta(
         self,
         path: str,
@@ -305,126 +421,52 @@ class PooledHttpsTransport:
             "Connection": "keep-alive",
             "x-goog-api-key": api_key,
         }
-        started_at = time.monotonic()
-        total_deadline = started_at + max(float(stream_cap_sec), float(first_byte_timeout_sec), 2.5)
 
-        for attempt in range(2):
-            if abort_event is not None and abort_event.is_set():
-                raise RuntimeError("Aborted: request superseded")
-            remaining_total = total_deadline - time.monotonic()
-            if remaining_total <= 0.4:
-                raise TimeoutError("Gemini request timed out")
-            per_io_timeout = min(max(1.0, float(first_byte_timeout_sec)), remaining_total)
-            conn: Optional[_FastHTTPSConnection] = None
-            used_pooled = False
-            saw_any_response_bytes = False
-            try:
-                conn, used_pooled = self.acquire(
-                    per_io_timeout,
-                    connect_timeout_sec=min(3.5, max(1.0, remaining_total * 0.5)),
-                    force_fresh=(attempt > 0),
+        def _handle(conn: _FastHTTPSConnection, resp: http.client.HTTPResponse, total_deadline: float) -> Tuple[Tuple[str, Dict[str, Any]], bool]:
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if resp.status >= 400:
+                raw_err = resp.read()
+                self._close_conn_quiet(conn)
+                err_text = raw_err.decode("utf-8", errors="ignore")
+                raise RuntimeError(f"Gemini HTTP {resp.status}: {err_text[:220]}")
+
+            if expect_sse and "text/event-stream" in ctype or (
+                expect_sse and "application/json" not in ctype and ":streamgeneratecontent" in path.lower()
+            ):
+                sse_state: Dict[str, Any] = {"saw_event": False, "saw_candidate": False, "block_reason": ""}
+                text_parts, saw_bytes = self._read_sse_stream(
+                    conn, resp, self.flush_sse_event, sse_state, first_byte_timeout_sec, total_deadline, abort_event, "Gemini"
                 )
-                if conn.sock is not None:
-                    conn.sock.settimeout(per_io_timeout)
-                conn.request("POST", path, body=body_bytes, headers=headers)
-                resp = conn.getresponse()
-                ctype = (resp.getheader("Content-Type") or "").lower()
-
-                if resp.status >= 400:
-                    raw_err = resp.read()
-                    self._close_conn_quiet(conn)
-                    err_text = raw_err.decode("utf-8", errors="ignore")
-                    raise RuntimeError(f"Gemini HTTP {resp.status}: {err_text[:220]}")
-
-                if expect_sse and "text/event-stream" in ctype or (
-                    expect_sse and "application/json" not in ctype and ":streamgeneratecontent" in path.lower()
-                ):
-                    raw_buf = bytearray()
-                    event_lines: List[str] = []
-                    text_parts: List[str] = []
-                    sse_state: Dict[str, Any] = {
-                        "saw_event": False,
-                        "saw_candidate": False,
-                        "block_reason": "",
-                    }
-
-                    while True:
-                        if abort_event is not None and abort_event.is_set():
-                            self._close_conn_quiet(conn)
-                            raise RuntimeError("Aborted: request superseded")
-
-                        rem = total_deadline - time.monotonic()
-                        if rem <= 0.0:
-                            raise TimeoutError("Gemini response stream timed out")
-
-                        chunk_timeout = min(
-                            max(1.0, float(first_byte_timeout_sec))
-                            if not sse_state["saw_event"]
-                            else min(8.5, max(2.0, float(first_byte_timeout_sec))),
-                            max(0.5, rem),
-                        )
-                        if conn.sock is not None:
-                            conn.sock.settimeout(chunk_timeout)
-
-                        chunk = resp.read1(8192)
-                        if not chunk:
-                            break
-                        saw_any_response_bytes = True
-                        raw_buf.extend(chunk)
-
-                        while True:
-                            nl = raw_buf.find(b"\n")
-                            if nl < 0:
-                                break
-                            line = bytes(raw_buf[:nl]).rstrip(b"\r").decode("utf-8", errors="replace")
-                            del raw_buf[: nl + 1]
-                            if line == "":
-                                self.flush_sse_event(event_lines, text_parts, sse_state)
-                            elif line.startswith("data:"):
-                                event_lines.append(line[5:].lstrip())
-
-                    if raw_buf:
-                        tail_line = bytes(raw_buf).rstrip(b"\r").decode("utf-8", errors="replace")
-                        if tail_line.startswith("data:"):
-                            event_lines.append(tail_line[5:].lstrip())
-                    self.flush_sse_event(event_lines, text_parts, sse_state)
-
-                    if resp.isclosed():
-                        self.release(conn)
-                    else:
-                        self._close_conn_quiet(conn)
-
-                    if not sse_state["saw_candidate"] and not text_parts:
-                        if sse_state["block_reason"]:
-                            raise RuntimeError(f"Gemini blocked response ({sse_state['block_reason']})")
-                        raise RuntimeError("Gemini returned no candidates")
-
-                    text_out = "".join(text_parts).strip()
-                    if not text_out:
-                        raise RuntimeError("Gemini returned empty response")
-                    return (text_out, {})
-
-                raw = resp.read()
-                saw_any_response_bytes = bool(raw)
-                self.release(conn)
-                body = json.loads(raw.decode("utf-8"))
-                candidates = body.get("candidates") or []
-                if not candidates:
+                if not sse_state["saw_candidate"] and not text_parts:
+                    if sse_state["block_reason"]:
+                        raise RuntimeError(f"Gemini blocked response ({sse_state['block_reason']})")
                     raise RuntimeError("Gemini returned no candidates")
-                text_out = self.extract_candidate_text(body).strip()
+                text_out = "".join(text_parts).strip()
                 if not text_out:
                     raise RuntimeError("Gemini returned empty response")
-                return (text_out, {})
-            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
-                self._close_conn_quiet(conn)
-                is_immediate_drop = isinstance(
-                    exc, (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)
-                )
-                if attempt == 0 and not saw_any_response_bytes and (used_pooled or is_immediate_drop):
-                    if (total_deadline - time.monotonic()) > 1.5:
-                        continue
-                raise
-        raise RuntimeError("HTTPS keep-alive request failed")
+                return ((text_out, {}), saw_bytes)
+
+            raw = resp.read()
+            self.release(conn)
+            body = json.loads(raw.decode("utf-8"))
+            if not (body.get("candidates") or []):
+                raise RuntimeError("Gemini returned no candidates")
+            text_out = self.extract_candidate_text(body).strip()
+            if not text_out:
+                raise RuntimeError("Gemini returned empty response")
+            return ((text_out, {}), bool(raw))
+
+        return self._execute_keepalive_post(
+            path=path,
+            body_bytes=body_bytes,
+            headers=headers,
+            provider_label="Gemini",
+            first_byte_timeout_sec=first_byte_timeout_sec,
+            stream_cap_sec=stream_cap_sec,
+            min_deadline_sec=2.5,
+            abort_event=abort_event,
+            handle_response_fn=_handle,
+        )
 
     @staticmethod
     def extract_openai_text(payload_obj: Dict[str, Any]) -> str:
@@ -447,6 +489,25 @@ class PooledHttpsTransport:
     ) -> None:
         _flush_openai_sse_event(event_lines, text_parts, state, provider_label=provider_label)
 
+    @classmethod
+    def _parse_openai_json_body(cls, body: Any, provider_label: str) -> str:
+        if isinstance(body, dict) and "error" in body:
+            err_info = body["error"]
+            if isinstance(err_info, dict):
+                code = err_info.get("code", 502)
+                message = str(err_info.get("message") or err_info)[:200]
+                raise RuntimeError(f"{provider_label} HTTP {code}: {message}".strip())
+            raise RuntimeError(f"{provider_label}: {str(err_info)[:200]}")
+        text_out = cls.extract_openai_text(body).strip() if isinstance(body, dict) else ""
+        if not text_out:
+            issue = (
+                cls.extract_openai_choice_issue(body, provider_label=provider_label)
+                if isinstance(body, dict)
+                else ""
+            )
+            raise RuntimeError(issue or f"{provider_label} returned empty response")
+        return text_out
+
     def post_openai_request(
         self,
         path: str,
@@ -465,139 +526,55 @@ class PooledHttpsTransport:
             "Accept": "text/event-stream, application/json" if expect_sse else "application/json",
             "Connection": "keep-alive",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "DeckAssist/1.1.1",
+            "User-Agent": "DeckAssist/1.1.2",
         }
         if extra_headers:
             for k, v in extra_headers.items():
                 if k and v:
                     headers[str(k)] = str(v)
-        started_at = time.monotonic()
-        total_deadline = started_at + max(float(stream_cap_sec), float(first_byte_timeout_sec), 3.0)
 
-        for attempt in range(2):
-            if abort_event is not None and abort_event.is_set():
-                raise RuntimeError("Aborted: request superseded")
-            remaining_total = total_deadline - time.monotonic()
-            if remaining_total <= 0.4:
-                raise TimeoutError(f"{provider_label} request timed out")
-            per_io_timeout = min(max(1.0, float(first_byte_timeout_sec)), remaining_total)
-            conn: Optional[_FastHTTPSConnection] = None
-            used_pooled = False
-            saw_any_response_bytes = False
-            try:
-                conn, used_pooled = self.acquire(
-                    per_io_timeout,
-                    connect_timeout_sec=min(3.5, max(1.0, remaining_total * 0.5)),
-                    force_fresh=(attempt > 0),
-                )
-                if conn.sock is not None:
-                    conn.sock.settimeout(per_io_timeout)
-                conn.request("POST", path, body=body_bytes, headers=headers)
-                resp = conn.getresponse()
-                ctype = (resp.getheader("Content-Type") or "").lower()
-
-                if resp.status >= 400:
-                    raw_err = resp.read()
-                    self._close_conn_quiet(conn)
-                    err_text = raw_err.decode("utf-8", errors="ignore")
-                    raise RuntimeError(f"{provider_label} HTTP {resp.status}: {err_text[:240]}")
-
-                if expect_sse and "text/event-stream" in ctype:
-                    raw_buf = bytearray()
-                    event_lines: List[str] = []
-                    text_parts: List[str] = []
-                    sse_state: Dict[str, Any] = {
-                        "saw_event": False,
-                        "saw_candidate": False,
-                        "choice_issue": "",
-                    }
-
-                    while True:
-                        if abort_event is not None and abort_event.is_set():
-                            self._close_conn_quiet(conn)
-                            raise RuntimeError("Aborted: request superseded")
-
-                        rem = total_deadline - time.monotonic()
-                        if rem <= 0.0:
-                            raise TimeoutError(f"{provider_label} response stream timed out")
-
-                        chunk_timeout = min(
-                            max(1.0, float(first_byte_timeout_sec))
-                            if not sse_state["saw_event"]
-                            else min(8.5, max(2.0, float(first_byte_timeout_sec))),
-                            max(0.5, rem),
-                        )
-                        if conn.sock is not None:
-                            conn.sock.settimeout(chunk_timeout)
-
-                        chunk = resp.read1(8192)
-                        if not chunk:
-                            break
-                        saw_any_response_bytes = True
-                        raw_buf.extend(chunk)
-
-                        while True:
-                            nl = raw_buf.find(b"\n")
-                            if nl < 0:
-                                break
-                            line = bytes(raw_buf[:nl]).rstrip(b"\r").decode("utf-8", errors="replace")
-                            del raw_buf[: nl + 1]
-                            if line == "":
-                                self.flush_openai_sse_event(
-                                    event_lines, text_parts, sse_state, provider_label=provider_label
-                                )
-                            elif line.startswith("data:"):
-                                event_lines.append(line[5:].lstrip())
-
-                    if raw_buf:
-                        tail_line = bytes(raw_buf).rstrip(b"\r").decode("utf-8", errors="replace")
-                        if tail_line.startswith("data:"):
-                            event_lines.append(tail_line[5:].lstrip())
-                    self.flush_openai_sse_event(
-                        event_lines, text_parts, sse_state, provider_label=provider_label
-                    )
-
-                    if resp.isclosed():
-                        self.release(conn)
-                    else:
-                        self._close_conn_quiet(conn)
-
-                    text_out = "".join(text_parts).strip()
-                    if not text_out:
-                        issue = str(sse_state.get("choice_issue") or "").strip()
-                        raise RuntimeError(issue or f"{provider_label} returned empty response")
-                    return text_out
-
-                raw = resp.read()
-                saw_any_response_bytes = bool(raw)
-                self.release(conn)
-                body = json.loads(raw.decode("utf-8"))
-                if isinstance(body, dict) and "error" in body:
-                    err_info = body["error"]
-                    if isinstance(err_info, dict):
-                        code = err_info.get("code", 502)
-                        message = str(err_info.get("message") or err_info)[:200]
-                        raise RuntimeError(f"{provider_label} HTTP {code}: {message}".strip())
-                    raise RuntimeError(f"{provider_label}: {str(err_info)[:200]}")
-                text_out = self.extract_openai_text(body).strip() if isinstance(body, dict) else ""
-                if not text_out:
-                    issue = (
-                        self.extract_openai_choice_issue(body, provider_label=provider_label)
-                        if isinstance(body, dict)
-                        else ""
-                    )
-                    raise RuntimeError(issue or f"{provider_label} returned empty response")
-                return text_out
-            except (http.client.HTTPException, OSError, BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
+        def _handle(conn: _FastHTTPSConnection, resp: http.client.HTTPResponse, total_deadline: float) -> Tuple[str, bool]:
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if resp.status >= 400:
+                raw_err = resp.read()
                 self._close_conn_quiet(conn)
-                is_immediate_drop = isinstance(
-                    exc, (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ssl.SSLEOFError)
+                err_text = raw_err.decode("utf-8", errors="ignore")
+                raise RuntimeError(f"{provider_label} HTTP {resp.status}: {err_text[:240]}")
+
+            if expect_sse and "text/event-stream" in ctype:
+                sse_state: Dict[str, Any] = {"saw_event": False, "saw_candidate": False, "choice_issue": ""}
+                text_parts, saw_bytes = self._read_sse_stream(
+                    conn,
+                    resp,
+                    lambda lines, parts, st: self.flush_openai_sse_event(lines, parts, st, provider_label=provider_label),
+                    sse_state,
+                    first_byte_timeout_sec,
+                    total_deadline,
+                    abort_event,
+                    provider_label,
                 )
-                if attempt == 0 and not saw_any_response_bytes and (used_pooled or is_immediate_drop):
-                    if (total_deadline - time.monotonic()) > 1.5:
-                        continue
-                raise
-        raise RuntimeError(f"{provider_label} HTTPS keep-alive request failed")
+                text_out = "".join(text_parts).strip()
+                if not text_out:
+                    issue = str(sse_state.get("choice_issue") or "").strip()
+                    raise RuntimeError(issue or f"{provider_label} returned empty response")
+                return (text_out, saw_bytes)
+
+            raw = resp.read()
+            self.release(conn)
+            body = json.loads(raw.decode("utf-8"))
+            return (self._parse_openai_json_body(body, provider_label), bool(raw))
+
+        return self._execute_keepalive_post(
+            path=path,
+            body_bytes=body_bytes,
+            headers=headers,
+            provider_label=provider_label,
+            first_byte_timeout_sec=first_byte_timeout_sec,
+            stream_cap_sec=stream_cap_sec,
+            min_deadline_sec=3.0,
+            abort_event=abort_event,
+            handle_response_fn=_handle,
+        )
 
     def post_request(
         self,

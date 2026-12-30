@@ -17,76 +17,70 @@ def _debug_log(logger, message: str) -> None:
     if logger is not None and hasattr(logger, "debug"):
         try:
             logger.debug(message)
-        except Exception:
-            pass
+        except (AttributeError, OSError, TypeError, ValueError):
+            # Ignore failing optional logger implementations.
+            return
 
 
-def should_capture_vision(transcript: str, is_game: bool = True) -> bool:
-    """Heuristic gate determining whether a question needs a live screen peek."""
-    q = " ".join(str(transcript or "").strip().lower().split())
-    if not q:
-        return False
+_EXPLICIT_VISUAL_PHRASES = (
+    "on screen",
+    "on my screen",
+    "on the screen",
+    "my screen",
+    "this screen",
+    "see on",
+    "do you see",
+    "can you see",
+    "what do you see",
+    "what can you see",
+    "looking at",
+    "am i looking at",
+    "what is this",
+    "what's this",
+    "whats this",
+    "what is that",
+    "what's that",
+    "whats that",
+    "who is this",
+    "who's this",
+    "whos this",
+    "where am i",
+    "where is this",
+    "how do i beat this",
+    "this boss",
+    "this enemy",
+    "this item",
+    "this weapon",
+    "this skill",
+    "this ability",
+    "this icon",
+    "this symbol",
+    "this sign",
+    "this glyph",
+    "this door",
+    "this gate",
+    "this puzzle",
+    "this quest",
+    "this menu",
+    "this error",
+    "this dialog",
+    "this dialogue",
+    "this prompt",
+    "this page",
+    "this game",
+    "right here",
+    "in front of me",
+    "highlighted",
+    "selected game",
+    "store page",
+    "health bar",
+    "stamina bar",
+    "status effect",
+    "minimap",
+)
 
-    explicit_visual_phrases = (
-        "on screen",
-        "on my screen",
-        "on the screen",
-        "my screen",
-        "this screen",
-        "see on",
-        "do you see",
-        "can you see",
-        "what do you see",
-        "what can you see",
-        "looking at",
-        "am i looking at",
-        "what is this",
-        "what's this",
-        "whats this",
-        "what is that",
-        "what's that",
-        "whats that",
-        "who is this",
-        "who's this",
-        "whos this",
-        "where am i",
-        "where is this",
-        "how do i beat this",
-        "this boss",
-        "this enemy",
-        "this item",
-        "this weapon",
-        "this skill",
-        "this ability",
-        "this icon",
-        "this symbol",
-        "this sign",
-        "this glyph",
-        "this door",
-        "this gate",
-        "this puzzle",
-        "this quest",
-        "this menu",
-        "this error",
-        "this dialog",
-        "this dialogue",
-        "this prompt",
-        "this page",
-        "this game",
-        "right here",
-        "in front of me",
-        "highlighted",
-        "selected game",
-        "store page",
-        "health bar",
-        "stamina bar",
-        "status effect",
-        "minimap",
-    )
-    if any(phrase in q for phrase in explicit_visual_phrases):
-        return True
-
-    visual_tokens = {
+_VISUAL_TOKENS = frozenset(
+    {
         "screen",
         "hud",
         "ui",
@@ -122,18 +116,24 @@ def should_capture_vision(transcript: str, is_game: bool = True) -> bool:
         "thumbnail",
         "cover",
     }
-    words = set(re.findall(r"[a-z0-9']+", q))
-    if words & visual_tokens:
-        return True
+)
 
-    if (
+
+def should_capture_vision(transcript: str, is_game: bool = True) -> bool:
+    """Heuristic gate determining whether a question needs a live screen peek."""
+    q = " ".join(str(transcript or "").strip().lower().split())
+    if not q:
+        return False
+    if any(phrase in q for phrase in _EXPLICIT_VISUAL_PHRASES):
+        return True
+    words = set(re.findall(r"[a-z0-9']+", q))
+    if words & _VISUAL_TOKENS:
+        return True
+    return bool(
         not is_game
         and ("library" in words or "home" in words or "store" in words)
-        and bool(words & {"see", "look", "show", "selected", "here", "this", "what"})
-    ):
-        return True
-
-    return False
+        and (words & {"see", "look", "show", "selected", "here", "this", "what"})
+    )
 
 
 def _list_drm_cards() -> list:
@@ -368,140 +368,139 @@ def _is_non_black_jpeg(jpeg_bytes: bytes, env: dict) -> bool:
     return len(jpeg_bytes) > 8500
 
 
-def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2.4, logger=None) -> tuple:
-    env = _resolve_display_env(decky_user)
-    deadline = time.monotonic() + max(0.8, min(3.0, float(max_budget_sec)))
-    ffmpeg_bin = shutil.which("ffmpeg")
-    gst_bin = shutil.which("gst-launch-1.0")
-    grim_bin = shutil.which("grim")
-    import_bin = shutil.which("import")
+def _try_capture_cmd(cmd: list, run_env: dict, timeout_s: float = 0.7, logger=None) -> str:
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=run_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+        )
+        if proc.returncode == 0 and _is_non_black_jpeg(proc.stdout, run_env):
+            return base64.b64encode(proc.stdout).decode("ascii")
+    except (OSError, subprocess.SubprocessError) as exc:
+        _debug_log(logger, f"Screen capture command failed ({cmd[0] if cmd else '?'}): {exc}")
+    return ""
 
-    def _try_cmd(cmd: list, run_env: dict, timeout_s: float = 0.7):
-        try:
-            proc = subprocess.run(
-                cmd,
-                env=run_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout_s,
+
+def _capture_tier_kmsgrab(ffmpeg_bin: str, env: dict, deadline: float, logger=None) -> str:
+    for card_dev in _list_drm_cards()[:2]:
+        if time.monotonic() >= deadline:
+            break
+        for vf_chain in (
+            "hwmap=derive_device=vaapi,hwdownload,format=bgr0,scale=896:-1",
+            "hwmap=derive_device=vaapi,scale_vaapi=w=896:h=-2:format=nv12,hwdownload,format=nv12",
+            "hwdownload,format=bgr0,scale=896:-1",
+        ):
+            if time.monotonic() >= deadline:
+                break
+            b64 = _try_capture_cmd(
+                [
+                    ffmpeg_bin,
+                    "-loglevel",
+                    "quiet",
+                    "-device",
+                    card_dev,
+                    "-f",
+                    "kmsgrab",
+                    "-i",
+                    "-",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    vf_chain,
+                    "-q:v",
+                    "6",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-",
+                ],
+                env,
+                timeout_s=0.65,
+                logger=logger,
             )
-            if proc.returncode == 0 and _is_non_black_jpeg(proc.stdout, env):
-                return base64.b64encode(proc.stdout).decode("ascii")
-        except (OSError, subprocess.SubprocessError) as exc:
-            _debug_log(logger, f"Screen capture command failed ({cmd[0] if cmd else '?'}): {exc}")
-        return ""
-
-    # Tier 1: DRM/KMS scanout via ffmpeg kmsgrab (captures Gamescope Home + Games + Overlay directly)
-    if ffmpeg_bin:
-        for card_dev in _list_drm_cards()[:2]:
-            if time.monotonic() >= deadline:
-                break
-            for vf_chain in (
-                "hwmap=derive_device=vaapi,hwdownload,format=bgr0,scale=896:-1",
-                "hwmap=derive_device=vaapi,scale_vaapi=w=896:h=-2:format=nv12,hwdownload,format=nv12",
-                "hwdownload,format=bgr0,scale=896:-1",
-            ):
-                if time.monotonic() >= deadline:
-                    break
-                b64 = _try_cmd(
-                    [
-                        ffmpeg_bin,
-                        "-loglevel",
-                        "quiet",
-                        "-device",
-                        card_dev,
-                        "-f",
-                        "kmsgrab",
-                        "-i",
-                        "-",
-                        "-frames:v",
-                        "1",
-                        "-vf",
-                        vf_chain,
-                        "-q:v",
-                        "6",
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "mjpeg",
-                        "-",
-                    ],
-                    env,
-                    timeout_s=0.65,
-                )
-                if b64:
-                    return (b64, "image/jpeg")
-
-    # Tier 2: Gamescope / PipeWire video node via GStreamer
-    if gst_bin and env.get("XDG_RUNTIME_DIR") and time.monotonic() < deadline:
-        for prop_name, prop_val in _find_pipewire_video_targets(env):
-            if time.monotonic() >= deadline:
-                break
-            tmp_jpg = ""
-            try:
-                fd, tmp_jpg = tempfile.mkstemp(prefix="decky_shot_", suffix=".jpg")
-                os.close(fd)
-
-                subprocess.run(
-                    [
-                        gst_bin,
-                        "-q",
-                        "-e",
-                        "pipewiresrc",
-                        f"{prop_name}={prop_val}",
-                        "num-buffers=1",
-                        "!",
-                        "videoconvert",
-                        "!",
-                        "videoscale",
-                        "!",
-                        "video/x-raw,width=896",
-                        "!",
-                        "jpegenc",
-                        "quality=74",
-                        "!",
-                        "filesink",
-                        f"location={tmp_jpg}",
-                    ],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=0.65,
-                )
-
-                if os.path.isfile(tmp_jpg):
-                    with open(tmp_jpg, "rb") as f:
-                        img_bytes = f.read()
-                    if _is_non_black_jpeg(img_bytes, env):
-                        return (base64.b64encode(img_bytes).decode("ascii"), "image/jpeg")
-            except (OSError, subprocess.SubprocessError) as exc:
-                _debug_log(logger, f"PipeWire screen capture failed ({prop_name}={prop_val}): {exc}")
-            finally:
-                if tmp_jpg and os.path.exists(tmp_jpg):
-                    try:
-                        os.unlink(tmp_jpg)
-                    except OSError:
-                        pass
-
-    # Tier 3: Wayland screencopy via grim
-    if grim_bin and time.monotonic() < deadline:
-        for w_sock in _list_wayland_displays(env.get("XDG_RUNTIME_DIR", ""))[:3]:
-            if time.monotonic() >= deadline:
-                break
-            w_env = dict(env)
-            w_env["WAYLAND_DISPLAY"] = w_sock
-            b64 = _try_cmd([grim_bin, "-t", "jpeg", "-q", "72", "-"], w_env, timeout_s=0.65)
             if b64:
-                return (b64, "image/jpeg")
+                return b64
+    return ""
 
-    # Tier 4: X11 / XWayland across all sockets rejecting solid-black surfaces
+
+def _capture_tier_pipewire(gst_bin: str, env: dict, deadline: float, logger=None) -> str:
+    if not env.get("XDG_RUNTIME_DIR") or time.monotonic() >= deadline:
+        return ""
+    for prop_name, prop_val in _find_pipewire_video_targets(env):
+        if time.monotonic() >= deadline:
+            break
+        tmp_jpg = ""
+        try:
+            fd, tmp_jpg = tempfile.mkstemp(prefix="decky_shot_", suffix=".jpg")
+            os.close(fd)
+            subprocess.run(
+                [
+                    gst_bin,
+                    "-q",
+                    "-e",
+                    "pipewiresrc",
+                    f"{prop_name}={prop_val}",
+                    "num-buffers=1",
+                    "!",
+                    "videoconvert",
+                    "!",
+                    "videoscale",
+                    "!",
+                    "video/x-raw,width=896",
+                    "!",
+                    "jpegenc",
+                    "quality=74",
+                    "!",
+                    "filesink",
+                    f"location={tmp_jpg}",
+                ],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.65,
+            )
+            if os.path.isfile(tmp_jpg):
+                with open(tmp_jpg, "rb") as f:
+                    img_bytes = f.read()
+                if _is_non_black_jpeg(img_bytes, env):
+                    return base64.b64encode(img_bytes).decode("ascii")
+        except (OSError, subprocess.SubprocessError) as exc:
+            _debug_log(logger, f"PipeWire screen capture failed ({prop_name}={prop_val}): {exc}")
+        finally:
+            if tmp_jpg and os.path.exists(tmp_jpg):
+                try:
+                    os.unlink(tmp_jpg)
+                except OSError:
+                    pass
+    return ""
+
+
+def _capture_tier_wayland(grim_bin: str, env: dict, deadline: float, logger=None) -> str:
+    if time.monotonic() >= deadline:
+        return ""
+    for w_sock in _list_wayland_displays(env.get("XDG_RUNTIME_DIR", ""))[:3]:
+        if time.monotonic() >= deadline:
+            break
+        w_env = dict(env)
+        w_env["WAYLAND_DISPLAY"] = w_sock
+        b64 = _try_capture_cmd([grim_bin, "-t", "jpeg", "-q", "72", "-"], w_env, timeout_s=0.65, logger=logger)
+        if b64:
+            return b64
+    return ""
+
+
+def _capture_tier_x11(ffmpeg_bin, import_bin, env: dict, deadline: float, logger=None) -> str:
     for disp in _list_x11_displays()[:4]:
         if time.monotonic() >= deadline:
             break
         x_env = dict(env)
         x_env["DISPLAY"] = disp
         if ffmpeg_bin:
-            b64 = _try_cmd(
+            b64 = _try_capture_cmd(
                 [
                     ffmpeg_bin,
                     "-loglevel",
@@ -526,18 +525,52 @@ def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2
                 ],
                 x_env,
                 timeout_s=0.65,
+                logger=logger,
             )
             if b64:
-                return (b64, "image/jpeg")
-
+                return b64
         if import_bin and time.monotonic() < deadline:
-            b64 = _try_cmd(
+            b64 = _try_capture_cmd(
                 [import_bin, "-window", "root", "-resize", "896x560", "-quality", "72", "jpg:-"],
                 x_env,
                 timeout_s=0.65,
+                logger=logger,
             )
             if b64:
-                return (b64, "image/jpeg")
+                return b64
+    return ""
+
+
+def capture_screen_snapshot_sync(decky_user: str = "", max_budget_sec: float = 2.4, logger=None) -> tuple:
+    env = _resolve_display_env(decky_user)
+    deadline = time.monotonic() + max(0.8, min(3.0, float(max_budget_sec)))
+    ffmpeg_bin = shutil.which("ffmpeg")
+    gst_bin = shutil.which("gst-launch-1.0")
+    grim_bin = shutil.which("grim")
+    import_bin = shutil.which("import")
+
+    # Tier 1: DRM/KMS scanout via ffmpeg kmsgrab (captures Gamescope Home + Games + Overlay directly)
+    if ffmpeg_bin:
+        b64 = _capture_tier_kmsgrab(ffmpeg_bin, env, deadline, logger=logger)
+        if b64:
+            return (b64, "image/jpeg")
+
+    # Tier 2: Gamescope / PipeWire video node via GStreamer
+    if gst_bin:
+        b64 = _capture_tier_pipewire(gst_bin, env, deadline, logger=logger)
+        if b64:
+            return (b64, "image/jpeg")
+
+    # Tier 3: Wayland screencopy via grim
+    if grim_bin:
+        b64 = _capture_tier_wayland(grim_bin, env, deadline, logger=logger)
+        if b64:
+            return (b64, "image/jpeg")
+
+    # Tier 4: X11 / XWayland across all sockets rejecting solid-black surfaces
+    b64 = _capture_tier_x11(ffmpeg_bin, import_bin, env, deadline, logger=logger)
+    if b64:
+        return (b64, "image/jpeg")
 
     if logger is not None:
         logger.info("Screen vision capture returned no non-black frame across DRM/PipeWire/Wayland/X11")

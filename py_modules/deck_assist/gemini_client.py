@@ -52,7 +52,7 @@ class GeminiClient:
         self._transport.clear_idle()
         try:
             self._executor.shutdown(wait=False, cancel_futures=True)
-        except Exception:
+        except (RuntimeError, OSError):
             pass
 
     def warm_https_connection(self) -> bool:
@@ -195,6 +195,47 @@ class GeminiClient:
         )
         return text_out
 
+    def _submit_model_call(
+        self,
+        model: str,
+        parts: List[Dict[str, Any]],
+        system_instruction: str,
+        json_mode: bool,
+        active_schema: Dict[str, Any],
+        timeout_sec: float,
+        stream_cap_sec: Optional[float],
+        abort_event: threading.Event,
+    ) -> concurrent.futures.Future:
+        return self._executor.submit(
+            self.call_single_model_once_with_meta,
+            model,
+            parts,
+            system_instruction,
+            json_mode,
+            active_schema,
+            timeout_sec,
+            stream_cap_sec,
+            None,
+            abort_event,
+        )
+
+    def _finish_race_error(
+        self,
+        model: str,
+        exc: Exception,
+        abort_event: threading.Event,
+        errors: List[Exception],
+        log_suffix: str = "",
+    ) -> None:
+        msg = str(exc)
+        if is_auth_error(msg):
+            abort_event.set()
+            raise RuntimeError(format_gemini_error(msg))
+        self.mark_model_cooldown(model, msg)
+        errors.append(exc)
+        if self._logger is not None:
+            self._logger.warning(f"Model {model} failed ({msg}){log_suffix}")
+
     def _race_models_staggered(
         self,
         ordered: List[str],
@@ -227,40 +268,14 @@ class GeminiClient:
                 raise
 
         errors: List[Exception] = []
-        futures: Dict[concurrent.futures.Future, str] = {}
         first_model = ordered[0]
-        futures[
-            self._executor.submit(
-                self.call_single_model_once_with_meta,
-                first_model,
-                parts,
-                system_instruction,
-                json_mode,
-                active_schema,
-                timeout_sec,
-                stream_cap_sec,
-                None,
-                abort_event,
-            )
-        ] = first_model
+        futures: Dict[concurrent.futures.Future, str] = {
+            self._submit_model_call(
+                first_model, parts, system_instruction, json_mode, active_schema, timeout_sec, stream_cap_sec, abort_event
+            ): first_model
+        }
 
-        if stagger_sec <= 0.0:
-            for m in ordered[1:]:
-                futures[
-                    self._executor.submit(
-                        self.call_single_model_once_with_meta,
-                        m,
-                        parts,
-                        system_instruction,
-                        json_mode,
-                        active_schema,
-                        timeout_sec,
-                        stream_cap_sec,
-                        None,
-                        abort_event,
-                    )
-                ] = m
-        else:
+        if stagger_sec > 0.0:
             done, _ = concurrent.futures.wait(futures.keys(), timeout=stagger_sec)
             if done:
                 first_fut = next(iter(done))
@@ -270,30 +285,17 @@ class GeminiClient:
                     self.clear_model_cooldown(first_model)
                     return out
                 except Exception as exc:
-                    msg = str(exc)
-                    if is_auth_error(msg):
-                        abort_event.set()
-                        raise RuntimeError(format_gemini_error(msg))
-                    self.mark_model_cooldown(first_model, msg)
-                    errors.append(exc)
-                    if self._logger is not None:
-                        self._logger.warning(f"Model {first_model} failed ({msg}), switching immediately to fallback")
-                    futures.pop(first_fut, None)
-            for m in ordered[1:]:
-                futures[
-                    self._executor.submit(
-                        self.call_single_model_once_with_meta,
-                        m,
-                        parts,
-                        system_instruction,
-                        json_mode,
-                        active_schema,
-                        timeout_sec,
-                        stream_cap_sec,
-                        None,
-                        abort_event,
+                    self._finish_race_error(
+                        first_model, exc, abort_event, errors, ", switching immediately to fallback"
                     )
-                ] = m
+                    futures.pop(first_fut, None)
+
+        for model in ordered[1:]:
+            futures[
+                self._submit_model_call(
+                    model, parts, system_instruction, json_mode, active_schema, timeout_sec, stream_cap_sec, abort_event
+                )
+            ] = model
 
         for fut in concurrent.futures.as_completed(futures):
             model = futures[fut]
@@ -306,14 +308,7 @@ class GeminiClient:
                         other_fut.cancel()
                 return out
             except Exception as exc:
-                msg = str(exc)
-                if is_auth_error(msg):
-                    abort_event.set()
-                    raise RuntimeError(format_gemini_error(msg))
-                self.mark_model_cooldown(model, msg)
-                errors.append(exc)
-                if self._logger is not None:
-                    self._logger.warning(f"Model {model} failed ({msg})")
+                self._finish_race_error(model, exc, abort_event, errors)
         abort_event.set()
         raise pick_preferred_error(errors)
 

@@ -61,6 +61,25 @@ class MainPluginBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(res["ok"])
                 mock_verify.assert_not_called()
 
+    async def test_save_and_verify_provider_key_does_not_auto_switch_openrouter(self):
+        clean_env = {
+            k: v for k, v in os.environ.items() if k not in ("GEMINI_API_KEY", "OPENROUTER_API_KEY")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True), tempfile.TemporaryDirectory() as tmpdir:
+            plugin, _ = self._load_plugin_in_tmpdir(tmpdir)
+            self.assertEqual(plugin._store.get_active_answer_provider(), "gemini")
+            with mock.patch.object(
+                plugin._openai_compat, "verify_api_key_sync", return_value={"ok": True}
+            ) as mock_verify:
+                res = await plugin.save_and_verify_provider_key(
+                    "openrouter", "sk-or-v1-ValidOpenRouterTestKey987654"
+                )
+            mock_verify.assert_called_once()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["active_answer_provider"], "gemini")
+            self.assertEqual(plugin._store.get_active_answer_provider(), "gemini")
+            self.assertTrue(res["provider_status"]["openrouter"]["has_key"])
+
     async def test_prewarm_live_ws_uses_public_is_recording_method(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             plugin, _ = self._load_plugin_in_tmpdir(tmpdir)
