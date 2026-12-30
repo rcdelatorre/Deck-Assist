@@ -61,7 +61,7 @@ class Plugin:
         )
 
     async def _main(self):
-        await asyncio.to_thread(self._store.sweep_stale_temp_files, 300.0, self._voice._voice_pcm_path)
+        await asyncio.to_thread(self._store.sweep_stale_temp_files, 300.0, self._voice.get_active_pcm_path())
         self._store.load()
         self.settings = self._store.data
         decky.logger.info("Deck Assist initialized (pure stdlib modular backend)")
@@ -163,7 +163,7 @@ class Plugin:
 
     async def prewarm_live_ws(self) -> Dict[str, Any]:
         return await self._live_ws.prewarm(
-            is_busy_fn=lambda: self._voice._voice_state == VoiceState.RECORDING.value,
+            is_busy_fn=self._voice.is_recording,
             warm_https_fn=self._gemini.warm_https_connection,
         )
 

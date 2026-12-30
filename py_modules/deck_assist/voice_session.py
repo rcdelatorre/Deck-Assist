@@ -125,6 +125,12 @@ class VoiceSessionController:
     def _voice_pcm_path(self) -> str:
         return self._capture.pcm_path
 
+    def get_active_pcm_path(self) -> str:
+        return self._capture.pcm_path
+
+    def is_recording(self) -> bool:
+        return self._voice_state == VoiceState.RECORDING.value
+
     def _handle_live_transcript(self, txt: str, epoch: int) -> None:
         if self._voice_state == VoiceState.RECORDING.value and epoch == self._voice_capture_epoch:
             self._voice_live_transcript = txt

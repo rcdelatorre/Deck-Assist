@@ -68,6 +68,16 @@ class PublicHttpTests(unittest.TestCase):
         cache.clear()
         self.assertEqual(len(cache), 0)
 
+        # LRU keeps recently read entry over older untouched entry
+        lru = TtlCache(ttl_sec=60.0, max_entries=2, stale_ttl_sec=60.0, negative_ttl_sec=60.0)
+        lru.set("a", 1)
+        lru.set("b", 2)
+        self.assertEqual(lru.get("a"), 1)
+        lru.set("c", 3)
+        self.assertEqual(lru.get("a"), 1)
+        self.assertIsNone(lru.get("b"))
+        self.assertEqual(lru.get("c"), 3)
+
     def test_clean_markup_snippet_strips_html_bbcode_and_urls(self):
         raw = (
             "{STEAM_CLAN_IMAGE}/123/banner.png "
@@ -89,6 +99,7 @@ class PublicHttpTests(unittest.TestCase):
             self.assertIsNone(fetch_allowlisted_json("http://api.steampowered.com/a", allowed, cache))
             self.assertIsNone(fetch_allowlisted_json("https://evil.example/a", allowed, cache))
             self.assertIsNone(fetch_allowlisted_json("https://api.steampowered.com:8443/a", allowed, cache))
+            self.assertIsNone(fetch_allowlisted_json("https://user:pass@api.steampowered.com/a", allowed, cache))
             mock_get.assert_not_called()
 
         url = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=570"

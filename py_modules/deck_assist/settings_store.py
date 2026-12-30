@@ -1,11 +1,13 @@
 """Settings persistence (0600 atomic writes), API key masking, temp file cleanup, and Q&A history."""
 
+import copy
 import json
 import os
+import stat
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Tuple
 
 from .audio_dsp import gate_threshold_from_sensitivity, normalize_mic_sensitivity
 from .config_loader import PROVIDER_IDS, PROVIDER_SPECS, normalize_provider_id
@@ -33,6 +35,27 @@ PROVIDER_ENV_VARS: Dict[str, str] = {
     "openrouter": "OPENROUTER_API_KEY",
 }
 
+WRITABLE_SETTING_KEYS: FrozenSet[str] = frozenset({
+    "mic_sensitivity",
+    "voice_activation_mode",
+    "screen_vision_enabled",
+    "search_grounding_enabled",
+    "active_answer_provider",
+    "last_focused_id",
+})
+
+WRITABLE_PROFILE_KEYS: FrozenSet[str] = frozenset({
+    "gamer_tag",
+    "spoiler_policy",
+    "assistant_style",
+    "custom_context",
+})
+
+VALID_ACTIVATION_MODES: FrozenSet[str] = frozenset({
+    "push_to_talk",
+    "continuous",
+})
+
 LEGACY_SETTINGS_KEYS = (
     "voice_trigger_binding",
     "overlay_enabled",
@@ -58,13 +81,16 @@ class ConversationHistory:
 
     def __init__(self, max_turns: int = 4):
         self._max_turns = max(1, int(max_turns))
+        self._lock = threading.Lock()
         self._turns: List[Dict[str, str]] = []
 
     def format_block(self) -> str:
-        if not self._turns:
+        with self._lock:
+            snapshot = list(self._turns[-self._max_turns :])
+        if not snapshot:
             return ""
         items: List[str] = []
-        for turn in self._turns[-self._max_turns :]:
+        for turn in snapshot:
             q = str(turn.get("q") or "")[:140]
             a = str(turn.get("a") or "")[:180]
             g = str(turn.get("game") or "")[:60]
@@ -74,17 +100,20 @@ class ConversationHistory:
         return ("Recent session Q&A (for follow-up context only):\n" + "\n".join(items)) if items else ""
 
     def record(self, game_title: str, question: str, answer: str, scope: str) -> None:
-        self._turns.append({
+        entry = {
             "game": str(game_title or "")[:60],
             "q": str(question or "")[:140],
             "a": str(answer or "")[:180],
             "scope": str(scope or "general"),
-        })
-        if len(self._turns) > self._max_turns:
-            self._turns = self._turns[-self._max_turns :]
+        }
+        with self._lock:
+            self._turns.append(entry)
+            if len(self._turns) > self._max_turns:
+                self._turns = self._turns[-self._max_turns :]
 
     def clear(self) -> None:
-        self._turns.clear()
+        with self._lock:
+            self._turns.clear()
 
 
 class SettingsStore:
@@ -93,9 +122,26 @@ class SettingsStore:
     def __init__(self, settings_file: str, logger: Any = None):
         self.settings_file = settings_file
         self._logger = logger
-        self._lock = threading.Lock()
-        self.data: Dict[str, Any] = json.loads(json.dumps(DEFAULT_SETTINGS))
+        self._lock = threading.RLock()
+        self.data: Dict[str, Any] = copy.deepcopy(DEFAULT_SETTINGS)
         self.data.setdefault("provider_keys", {})
+
+    def _log_warning(self, message: str) -> None:
+        if self._logger is not None and hasattr(self._logger, "warning"):
+            try:
+                self._logger.warning(message)
+            except Exception:
+                pass
+
+    def _tighten_mode(self, path: str, mode: int, label: str) -> None:
+        if os.name != "posix":
+            return
+        try:
+            current_mode = stat.S_IMODE(os.stat(path).st_mode)
+            if current_mode != mode:
+                os.chmod(path, mode)
+        except OSError as exc:
+            self._log_warning(f"Unable to enforce {oct(mode)} permissions on {label}: {exc}")
 
     @staticmethod
     def mask_secret(value: str) -> str:
@@ -129,48 +175,54 @@ class SettingsStore:
         env_val = os.environ.get(env_name, "").strip() if env_name else ""
         if env_val:
             return env_val
-        keys_map = self._sync_provider_keys_map()
-        return keys_map.get(pid, "")
+        with self._lock:
+            keys_map = self._sync_provider_keys_map()
+            return keys_map.get(pid, "")
 
     def set_provider_key(self, provider: str, raw_key: str) -> str:
         pid = normalize_provider_id(provider)
         clean = str(raw_key or "").strip()
-        keys_map = self._sync_provider_keys_map()
-        if clean:
-            keys_map[pid] = clean
-            if pid == "gemini":
-                self.data["gemini_api_key"] = clean
-        else:
-            keys_map.pop(pid, None)
-            if pid == "gemini":
-                self.data.pop("gemini_api_key", None)
-        self.data["provider_keys"] = keys_map
+        with self._lock:
+            keys_map = self._sync_provider_keys_map()
+            if clean:
+                keys_map[pid] = clean
+                if pid == "gemini":
+                    self.data["gemini_api_key"] = clean
+            else:
+                keys_map.pop(pid, None)
+                if pid == "gemini":
+                    self.data.pop("gemini_api_key", None)
+            self.data["provider_keys"] = keys_map
         return self.mask_secret(clean)
 
     def clear_provider_key(self, provider: str) -> None:
         pid = normalize_provider_id(provider)
-        keys_map = self._sync_provider_keys_map()
-        keys_map.pop(pid, None)
-        if pid == "gemini":
-            self.data.pop("gemini_api_key", None)
-        self.data["provider_keys"] = keys_map
-        if self.get_active_answer_provider() == pid and pid != "gemini":
-            self.data["active_answer_provider"] = "gemini"
+        with self._lock:
+            keys_map = self._sync_provider_keys_map()
+            keys_map.pop(pid, None)
+            if pid == "gemini":
+                self.data.pop("gemini_api_key", None)
+            self.data["provider_keys"] = keys_map
+            if self.get_active_answer_provider() == pid and pid != "gemini":
+                self.data["active_answer_provider"] = "gemini"
 
     def get_active_answer_provider(self) -> str:
-        raw = self.data.get("active_answer_provider", "gemini")
+        with self._lock:
+            raw = self.data.get("active_answer_provider", "gemini")
         return normalize_provider_id(raw)
 
     def get_effective_answer_provider(self) -> Tuple[str, str]:
-        selected = self.get_active_answer_provider()
-        selected_key = self.get_api_key(selected)
-        if selected_key:
-            return (selected, selected_key)
-        gemini_key = self.get_api_key("gemini")
-        return ("gemini", gemini_key)
+        with self._lock:
+            selected = self.get_active_answer_provider()
+            selected_key = self.get_api_key(selected)
+            if selected_key:
+                return (selected, selected_key)
+            gemini_key = self.get_api_key("gemini")
+            return ("gemini", gemini_key)
 
     def get_mic_sensitivity(self) -> int:
-        return normalize_mic_sensitivity(self.data.get("mic_sensitivity", 75), 75)
+        with self._lock:
+            return normalize_mic_sensitivity(self.data.get("mic_sensitivity", 75), 75)
 
     def get_gate_threshold(self) -> int:
         return gate_threshold_from_sensitivity(self.get_mic_sensitivity())
@@ -178,32 +230,38 @@ class SettingsStore:
     def load(self) -> None:
         if not os.path.exists(self.settings_file):
             return
+        self._tighten_mode(self.settings_file, 0o600, "settings.json")
         try:
             with open(self.settings_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
-                profile = loaded.pop("account_profile", None)
-                self.data.update(loaded)
-                if isinstance(profile, dict):
-                    profile.pop("linked_email", None)
-                    self.data["account_profile"].update(profile)
-                normalize_profile_fields(self.data["account_profile"])
-                self.data["mic_sensitivity"] = normalize_mic_sensitivity(
-                    self.data.get("mic_sensitivity", 75), 75
-                )
-                self.data["screen_vision_enabled"] = bool(
-                    self.data.get("screen_vision_enabled", True)
-                )
-                self.data["search_grounding_enabled"] = bool(
-                    self.data.get("search_grounding_enabled", True)
-                )
-                self.data["active_answer_provider"] = normalize_provider_id(
-                    self.data.get("active_answer_provider", "gemini")
-                )
-                self.data["last_focused_id"] = str(self.data.get("last_focused_id") or "")[:64]
-                self._sync_provider_keys_map()
-                for legacy_key in LEGACY_SETTINGS_KEYS:
-                    self.data.pop(legacy_key, None)
+                with self._lock:
+                    profile = loaded.pop("account_profile", None)
+                    self.data.update(loaded)
+                    if isinstance(profile, dict):
+                        profile.pop("linked_email", None)
+                        self.data["account_profile"].update(profile)
+                    normalize_profile_fields(self.data["account_profile"])
+                    self.data["mic_sensitivity"] = normalize_mic_sensitivity(
+                        self.data.get("mic_sensitivity", 75), 75
+                    )
+                    mode = str(self.data.get("voice_activation_mode") or "push_to_talk")
+                    self.data["voice_activation_mode"] = (
+                        mode if mode in VALID_ACTIVATION_MODES else "push_to_talk"
+                    )
+                    self.data["screen_vision_enabled"] = bool(
+                        self.data.get("screen_vision_enabled", True)
+                    )
+                    self.data["search_grounding_enabled"] = bool(
+                        self.data.get("search_grounding_enabled", True)
+                    )
+                    self.data["active_answer_provider"] = normalize_provider_id(
+                        self.data.get("active_answer_provider", "gemini")
+                    )
+                    self.data["last_focused_id"] = str(self.data.get("last_focused_id") or "")[:64]
+                    self._sync_provider_keys_map()
+                    for legacy_key in LEGACY_SETTINGS_KEYS:
+                        self.data.pop(legacy_key, None)
         except Exception as exc:
             if self._logger is not None:
                 self._logger.error(f"Failed loading settings: {exc}")
@@ -212,18 +270,16 @@ class SettingsStore:
         with self._lock:
             self._sync_provider_keys_map()
             cfg_dir = os.path.dirname(self.settings_file)
-            os.makedirs(cfg_dir, exist_ok=True)
-            snapshot = json.loads(json.dumps(self.data))
+            os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+            self._tighten_mode(cfg_dir, 0o700, "settings directory")
+            snapshot = copy.deepcopy(self.data)
             fd, tmp_path = tempfile.mkstemp(prefix=".settings_", suffix=".tmp", dir=cfg_dir)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(snapshot, f, indent=2)
                     f.flush()
                     os.fsync(f.fileno())
-                try:
-                    os.chmod(tmp_path, 0o600)
-                except OSError:
-                    pass
+                self._tighten_mode(tmp_path, 0o600, "temporary settings file")
                 os.replace(tmp_path, self.settings_file)
             except Exception:
                 try:
@@ -235,72 +291,68 @@ class SettingsStore:
 
     def build_provider_status(self) -> Dict[str, Dict[str, Any]]:
         status: Dict[str, Dict[str, Any]] = {}
-        for pid in PROVIDER_IDS:
-            key = self.get_api_key(pid)
-            status[pid] = {
-                "has_key": bool(key),
-                "key_masked": self.mask_secret(key),
-                "label": str(PROVIDER_SPECS[pid].get("label") or pid),
-                "model_display": str(PROVIDER_SPECS[pid].get("modelDisplay") or ""),
-            }
+        with self._lock:
+            for pid in PROVIDER_IDS:
+                key = self.get_api_key(pid)
+                status[pid] = {
+                    "has_key": bool(key),
+                    "key_masked": self.mask_secret(key),
+                    "label": str(PROVIDER_SPECS[pid].get("label") or pid),
+                    "model_display": str(PROVIDER_SPECS[pid].get("modelDisplay") or ""),
+                }
         return status
 
     def public_dict(self) -> Dict[str, Any]:
-        safe = json.loads(json.dumps(self.data))
-        safe.pop("gemini_api_key", None)
-        safe.pop("provider_keys", None)
-        gemini_key = self.get_api_key("gemini")
-        safe["mic_sensitivity"] = self.get_mic_sensitivity()
-        safe["gate_threshold"] = self.get_gate_threshold()
-        safe["has_api_key"] = bool(gemini_key)
-        safe["key_masked"] = self.mask_secret(gemini_key)
-        safe["active_answer_provider"] = self.get_active_answer_provider()
-        safe["provider_status"] = self.build_provider_status()
-        return safe
+        with self._lock:
+            safe = copy.deepcopy(self.data)
+            safe.pop("gemini_api_key", None)
+            safe.pop("provider_keys", None)
+            gemini_key = self.get_api_key("gemini")
+            safe["mic_sensitivity"] = self.get_mic_sensitivity()
+            safe["gate_threshold"] = self.get_gate_threshold()
+            safe["has_api_key"] = bool(gemini_key)
+            safe["key_masked"] = self.mask_secret(gemini_key)
+            safe["active_answer_provider"] = self.get_active_answer_provider()
+            safe["provider_status"] = self.build_provider_status()
+            return safe
 
     def apply_update(self, updated: Dict[str, Any]) -> Dict[str, Any]:
-        clean = dict(updated)
-        for ro_key in (
-            "has_api_key",
-            "key_masked",
-            "provider_status",
-            "gate_threshold",
-            "voice_trigger_binding",
-        ):
-            clean.pop(ro_key, None)
-        if "gemini_api_key" in clean:
-            cand_key = str(clean.get("gemini_api_key") or "").strip()
-            if not cand_key:
-                clean.pop("gemini_api_key", None)
-        if "provider_keys" in clean:
-            raw_pkeys = clean.pop("provider_keys")
-            if isinstance(raw_pkeys, dict):
-                keys_map = self._sync_provider_keys_map()
-                for pid in PROVIDER_IDS:
-                    if pid in raw_pkeys:
-                        val = str(raw_pkeys.get(pid) or "").strip()
-                        if val:
-                            keys_map[pid] = val
-                self.data["provider_keys"] = keys_map
-        profile = clean.pop("account_profile", None)
-        if "mic_sensitivity" in clean:
-            clean["mic_sensitivity"] = normalize_mic_sensitivity(
-                clean.get("mic_sensitivity"), self.get_mic_sensitivity()
-            )
-        if "screen_vision_enabled" in clean:
-            clean["screen_vision_enabled"] = bool(clean.get("screen_vision_enabled"))
-        if "search_grounding_enabled" in clean:
-            clean["search_grounding_enabled"] = bool(clean.get("search_grounding_enabled"))
-        if "active_answer_provider" in clean:
-            clean["active_answer_provider"] = normalize_provider_id(clean.get("active_answer_provider"))
-        if "last_focused_id" in clean:
-            clean["last_focused_id"] = str(clean.get("last_focused_id") or "")[:64]
-        self.data.update(clean)
-        if isinstance(profile, dict):
-            self.data["account_profile"].update(profile)
-        normalize_profile_fields(self.data["account_profile"])
-        self._sync_provider_keys_map()
-        return self.public_dict()
+        with self._lock:
+            clean: Dict[str, Any] = {}
+            for key in WRITABLE_SETTING_KEYS:
+                if key in updated:
+                    clean[key] = updated[key]
+
+            if "mic_sensitivity" in clean:
+                clean["mic_sensitivity"] = normalize_mic_sensitivity(
+                    clean.get("mic_sensitivity"), self.get_mic_sensitivity()
+                )
+            if "voice_activation_mode" in clean:
+                mode = str(clean.get("voice_activation_mode") or "").strip()
+                clean["voice_activation_mode"] = (
+                    mode if mode in VALID_ACTIVATION_MODES else self.data.get("voice_activation_mode", "push_to_talk")
+                )
+            if "screen_vision_enabled" in clean:
+                clean["screen_vision_enabled"] = bool(clean.get("screen_vision_enabled"))
+            if "search_grounding_enabled" in clean:
+                clean["search_grounding_enabled"] = bool(clean.get("search_grounding_enabled"))
+            if "active_answer_provider" in clean:
+                clean["active_answer_provider"] = normalize_provider_id(clean.get("active_answer_provider"))
+            if "last_focused_id" in clean:
+                clean["last_focused_id"] = str(clean.get("last_focused_id") or "")[:64]
+
+            self.data.update(clean)
+
+            profile = updated.get("account_profile")
+            if isinstance(profile, dict):
+                filtered_profile = {
+                    k: profile[k] for k in WRITABLE_PROFILE_KEYS if k in profile
+                }
+                if filtered_profile:
+                    self.data["account_profile"].update(filtered_profile)
+            normalize_profile_fields(self.data["account_profile"])
+            self._sync_provider_keys_map()
+            return self.public_dict()
 
     def sweep_stale_temp_files(self, max_age_sec: float = 300.0, active_pcm_path: str = "") -> None:
         now = time.time()

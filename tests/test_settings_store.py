@@ -22,19 +22,30 @@ class SettingsStoreTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 cfg_path = os.path.join(tmpdir, "settings.json")
                 store = SettingsStore(cfg_path)
+                store.set_provider_key("gemini", "AIzaSyExampleKey9999")
                 pub = store.apply_update({
                     "mic_sensitivity": 140,
-                    "gemini_api_key": "AIzaSyExampleKey9999",
+                    "voice_activation_mode": "invalid_mode",
+                    "gemini_api_key": "AIzaShouldBeIgnored12345",
+                    "provider_keys": {"openrouter": "sk-or-should-be-ignored"},
+                    "rogue_field": "nope",
                     "has_api_key": False,  # Read-only must be ignored
                     "account_profile": {
                         "assistant_style": "tactical",
                         "spoiler_policy": "strict",
+                        "unexpected_profile_key": "nope",
                     },
                 })
                 self.assertEqual(pub["mic_sensitivity"], 100)
                 self.assertEqual(pub["gate_threshold"], 5)
+                self.assertEqual(pub["voice_activation_mode"], "push_to_talk")
                 self.assertTrue(pub["has_api_key"])
+                self.assertEqual(store.get_api_key("gemini"), "AIzaSyExampleKey9999")
+                self.assertEqual(store.get_api_key("openrouter"), "")
                 self.assertNotIn("gemini_api_key", pub)
+                self.assertNotIn("rogue_field", pub)
+                self.assertNotIn("rogue_field", store.data)
+                self.assertNotIn("unexpected_profile_key", pub["account_profile"])
                 self.assertEqual(pub["account_profile"]["assistant_style"], "tactical")
 
                 store.save_disk()

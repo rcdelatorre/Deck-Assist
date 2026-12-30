@@ -1,5 +1,6 @@
 """Thread-safe TTL caching with stale-while-revalidate, negative caching, pooled HTTPS JSON fetching, and markup sanitization."""
 
+from collections import OrderedDict
 from concurrent.futures import Future, wait as futures_wait
 import html
 import http.client
@@ -21,7 +22,7 @@ _CACHE_MAX_ENTRIES = 64
 _DEFAULT_TIMEOUT_SEC = 2.4
 _MAX_RESPONSE_BYTES = 256 * 1024
 
-_USER_AGENT = "DeckAssist/1.0 (+https://github.com/rcdelatorre/Deck-Assist)"
+_USER_AGENT = "DeckAssist/1.1.1 (+https://github.com/rcdelatorre/Deck-Assist)"
 
 _HTML_TAG_RE = re.compile(r"<[^>]{1,200}>")
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -52,7 +53,7 @@ def clear_public_http_pools() -> None:
 
 
 class TtlCache:
-    """Thread-safe bounded TTL cache supporting negative entries and stale-on-error grace."""
+    """Thread-safe bounded LRU TTL cache supporting negative entries and stale-on-error grace."""
 
     def __init__(
         self,
@@ -67,7 +68,7 @@ class TtlCache:
         self._neg_ttl = max(0.0, negative_ttl_sec)
         self._lock = threading.Lock()
         # key -> (fresh_until, stale_until, is_negative, value)
-        self._store: Dict[str, Tuple[float, float, bool, Any]] = {}
+        self._store: "OrderedDict[str, Tuple[float, float, bool, Any]]" = OrderedDict()
 
     def _evict_if_full_locked(self, key: str, now: float) -> None:
         if key in self._store or len(self._store) < self._max:
@@ -75,10 +76,8 @@ class TtlCache:
         expired = [k for k, (_, stale_until, _, _) in list(self._store.items()) if stale_until <= now]
         for k in expired:
             self._store.pop(k, None)
-        if len(self._store) >= self._max:
-            oldest = next(iter(self._store), None)
-            if oldest is not None:
-                self._store.pop(oldest, None)
+        while len(self._store) >= self._max:
+            self._store.popitem(last=False)
 
     def lookup(self, key: str) -> Tuple[str, Optional[Any]]:
         """Return ('fresh', val), ('neg', None), ('stale', val), or ('miss', None)."""
@@ -89,8 +88,10 @@ class TtlCache:
                 return ("miss", None)
             fresh_until, stale_until, is_neg, value = entry
             if fresh_until > now:
+                self._store.move_to_end(key)
                 return ("neg", None) if is_neg else ("fresh", value)
             if not is_neg and stale_until > now:
+                self._store.move_to_end(key)
                 return ("stale", value)
             self._store.pop(key, None)
             return ("miss", None)
@@ -106,6 +107,7 @@ class TtlCache:
         with self._lock:
             self._evict_if_full_locked(key, now)
             self._store[key] = (fresh_until, stale_until, False, value)
+            self._store.move_to_end(key)
 
     def set_negative(self, key: str, ttl_sec: Optional[float] = None) -> None:
         neg_ttl = self._neg_ttl if ttl_sec is None else max(0.0, float(ttl_sec))
@@ -117,10 +119,12 @@ class TtlCache:
             if existing is not None and not existing[2] and existing[1] > now:
                 # Preserve existing positive payload in stale window while cooling down retries
                 self._store[key] = (now + neg_ttl, existing[1], False, existing[3])
+                self._store.move_to_end(key)
                 return
             self._evict_if_full_locked(key, now)
             neg_until = now + neg_ttl
             self._store[key] = (neg_until, neg_until, True, None)
+            self._store.move_to_end(key)
 
     def clear(self) -> None:
         with self._lock:
@@ -159,7 +163,14 @@ def fetch_allowlisted_json(
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
     netloc = parsed.netloc.lower()
-    if parsed.scheme != "https" or not host or netloc not in allowed_hosts or (parsed.port not in (None, 443)):
+    if (
+        parsed.scheme != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or netloc not in allowed_hosts
+        or (parsed.port not in (None, 443))
+    ):
         return None
     status, cached = cache.lookup(url)
     if status == "fresh":
