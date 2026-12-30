@@ -2,8 +2,11 @@
 
 import copy
 import json
+import logging
 import os
 from typing import Any, Dict
+
+_LOG = logging.getLogger(__name__)
 
 _FALLBACK_CONFIG: Dict[str, Any] = {
     "models": {
@@ -83,8 +86,8 @@ def load_gemini_config() -> Dict[str, Any]:
                 cfg[section].update(loaded[section])
         if isinstance(loaded.get("categories"), list) and loaded["categories"]:
             cfg["categories"] = [str(c) for c in loaded["categories"] if str(c).strip()]
-    except Exception:
-        pass
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        _LOG.warning("Failed reading gemini_config.json, using fallback defaults: %s", exc)
     return cfg
 
 
@@ -110,6 +113,8 @@ _FALLBACK_PROVIDER_CONFIG: Dict[str, Any] = {
             "docsLabel": "aistudio.google.com/app/apikey",
             "altDocsUrl": "https://console.cloud.google.com/projectselector2/apis/credentials",
             "altDocsLabel": "Cloud Console Project Credentials",
+            "apiEnableUrl": "https://console.cloud.google.com/apis/library/generativelanguage.googleapis.com",
+            "apiEnableLabel": "Generative Language API",
             "freeTierNote": "Free tier · Voice STT + Screen Vision",
             "setupInstructions": "Create a free Google Gemini API key on a phone, PC, or Desktop browser at AI Studio or Cloud Console (Gaming Mode blocks Google AI Studio).",
             "supportsVoice": True,
@@ -136,6 +141,8 @@ _FALLBACK_PROVIDER_CONFIG: Dict[str, Any] = {
             "docsLabel": "openrouter.ai/settings/keys",
             "altDocsUrl": "",
             "altDocsLabel": "",
+            "apiEnableUrl": "",
+            "apiEnableLabel": "",
             "freeTierNote": "Free tier ($0 router) · Screen Vision Included",
             "setupInstructions": "Open OpenRouter Keys on a phone or PC, create an API key ($0 free router works without a card), and paste your sk-or-... key.",
             "supportsVoice": False,
@@ -165,8 +172,8 @@ def load_provider_config() -> Dict[str, Any]:
             for pid, pspec in loaded["providers"].items():
                 if pid in cfg["providers"] and isinstance(pspec, dict):
                     cfg["providers"][pid].update(pspec)
-    except Exception:
-        pass
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        _LOG.warning("Failed reading provider_config.json, using fallback defaults: %s", exc)
     return cfg
 
 

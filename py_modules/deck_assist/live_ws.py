@@ -106,7 +106,7 @@ class LiveWsPool:
         if writer is not None:
             try:
                 writer.close()
-            except Exception:
+            except (OSError, RuntimeError):
                 pass
 
     async def _open_ipv4_first_tls(
@@ -229,8 +229,11 @@ class LiveWsPool:
             self._prewarm_task.cancel()
             try:
                 await self._prewarm_task
-            except BaseException:
+            except asyncio.CancelledError:
                 pass
+            except Exception as exc:
+                if self._logger is not None:
+                    self._logger.debug(f"Live WS prewarm task stop error: {exc}")
         self._prewarm_task = None
         async with self._lock:
             held = self._held
@@ -286,8 +289,9 @@ class LiveWsPool:
             if warm_https_fn is not None:
                 try:
                     await asyncio.to_thread(warm_https_fn)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if self._logger is not None:
+                        self._logger.debug(f"HTTPS connection prewarm failed: {exc}")
 
         self._prewarm_task = asyncio.create_task(_warm())
         return {"ok": True}

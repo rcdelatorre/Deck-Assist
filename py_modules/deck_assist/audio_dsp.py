@@ -13,7 +13,7 @@ def normalize_mic_sensitivity(raw, fallback: int = 75) -> int:
     try:
         val = int(round(float(raw)))
         return max(0, min(100, val))
-    except Exception:
+    except (TypeError, ValueError):
         return fallback
 
 
@@ -222,7 +222,7 @@ def read_pcm_slice_sync(path: str, offset: int) -> tuple:
             f.seek(offset)
             chunk = f.read()
             return (chunk, offset + len(chunk))
-    except Exception:
+    except OSError:
         return (b"", offset)
 
 
@@ -232,7 +232,7 @@ def read_file_bytes_sync(path: str) -> bytes:
     try:
         with open(path, "rb") as f:
             return f.read()
-    except Exception:
+    except OSError:
         return b""
 
 
@@ -243,7 +243,7 @@ def resolve_audio_env(decky_user: str = "") -> dict:
     if user_name != "root":
         try:
             target_uid = pwd.getpwnam(user_name).pw_uid
-        except Exception:
+        except KeyError:
             target_uid = None
 
     def _has_audio_sockets(rdir: str) -> bool:
@@ -264,7 +264,7 @@ def resolve_audio_env(decky_user: str = "") -> dict:
                     runtime_dir = cand
                     target_uid = int(entry)
                     break
-        except Exception:
+        except OSError:
             pass
         if not runtime_dir and os.path.isdir("/run/user/1000"):
             runtime_dir = "/run/user/1000"
@@ -288,6 +288,6 @@ def resolve_audio_env(decky_user: str = "") -> dict:
                 if os.path.isfile(cookie_path):
                     env["PULSE_COOKIE"] = cookie_path
                     break
-        except Exception:
+        except (KeyError, OSError):
             pass
     return env

@@ -1,15 +1,81 @@
 import { Router } from "@decky/ui";
 import type { ActiveGameInfo } from "../types";
 
+interface SteamAppCandidate {
+  appid?: number;
+  unAppID?: number;
+  m_unAppID?: number;
+  display_name?: string;
+  strDisplayName?: string;
+  name?: string;
+}
+
+interface SteamAppOverview {
+  display_name?: string;
+  strDisplayName?: string;
+  steam_deck_compat_category?: number;
+  minutes_playtime_forever?: number;
+  minutes_playtime_last_two_weeks?: number;
+}
+
+interface SteamAchievementItem {
+  bAchieved?: boolean;
+  strName?: string;
+  strID?: string;
+}
+
+interface SteamAppDetails {
+  achievements?: {
+    nAchieved?: number;
+    nTotal?: number;
+    vecHighlight?: SteamAchievementItem[];
+    vecAchieved?: SteamAchievementItem[];
+  };
+  vecDLC?: Array<{ bInstalled?: boolean; strName?: unknown }>;
+  strControllerConfigName?: string;
+  strCloudStatus?: string;
+  eCloudSync?: number;
+}
+
+interface SteamPerfState {
+  fps_limit?: number;
+  display_refresh_rate?: number;
+  refresh_rate?: number;
+  is_tdp_limit_enabled?: boolean;
+  tdp_limit?: number;
+  scaling_filter?: number;
+}
+
+interface DeckyRouterGlobals {
+  MainRunningApp?: SteamAppCandidate;
+  RunningApps?: SteamAppCandidate[];
+}
+
+interface SteamWindowGlobals {
+  Router?: DeckyRouterGlobals;
+  SteamUIStore?: DeckyRouterGlobals;
+  appStore?: { GetAppOverviewByAppID?: (appid: number) => SteamAppOverview | undefined };
+  appDetailsStore?: { GetAppDetails?: (appid: number) => SteamAppDetails | undefined };
+  friendStore?: {
+    self?: {
+      persona?: { m_strRichPresence?: string };
+      current_game_rich_presence?: string;
+      rich_presence_string?: string;
+    };
+  };
+  SystemPerfStore?: { msgState?: SteamPerfState } & SteamPerfState;
+}
+
 export function collectSteamClientContext(): Partial<ActiveGameInfo> {
-  const w = window as any;
+  const w = window as unknown as SteamWindowGlobals;
+  const router = Router as unknown as DeckyRouterGlobals | undefined;
   let title = "";
   let appid = 0;
 
   try {
-    const candidates = [
-      (Router as any)?.MainRunningApp,
-      (Router as any)?.RunningApps?.[0],
+    const candidates: Array<SteamAppCandidate | undefined> = [
+      router?.MainRunningApp,
+      router?.RunningApps?.[0],
       w.Router?.MainRunningApp,
       w.SteamUIStore?.MainRunningApp,
       w.SteamUIStore?.RunningApps?.[0],
@@ -24,7 +90,9 @@ export function collectSteamClientContext(): Partial<ActiveGameInfo> {
         break;
       }
     }
-  } catch {}
+  } catch {
+    // SteamUI internal globals vary across SteamOS client builds.
+  }
 
   const meta: Partial<ActiveGameInfo> = { title, appid };
 
@@ -47,7 +115,9 @@ export function collectSteamClientContext(): Partial<ActiveGameInfo> {
           meta.recentPlaytimeHours = Math.round((ov.minutes_playtime_last_two_weeks / 60) * 10) / 10;
         }
       }
-    } catch {}
+    } catch {
+      // Optional appStore overview lookup may throw if store is uninitialized.
+    }
 
     try {
       const details = w.appDetailsStore?.GetAppDetails?.(appid);
@@ -72,8 +142,8 @@ export function collectSteamClientContext(): Partial<ActiveGameInfo> {
         }
         if (Array.isArray(details.vecDLC)) {
           const dlcs = details.vecDLC
-            .filter((d: { bInstalled?: boolean; strName?: unknown }) => d?.bInstalled !== false && d?.strName)
-            .map((d: { strName?: unknown }) => String(d.strName).trim())
+            .filter((d) => d?.bInstalled !== false && d?.strName)
+            .map((d) => String(d.strName).trim())
             .filter(Boolean)
             .slice(0, 6);
           if (dlcs.length > 0) meta.installedDlcs = dlcs;
@@ -86,7 +156,9 @@ export function collectSteamClientContext(): Partial<ActiveGameInfo> {
           meta.cloudStatus = details.eCloudSync === 1 ? "Synced" : "";
         }
       }
-    } catch {}
+    } catch {
+      // Optional appDetailsStore lookup may be unavailable during game launch.
+    }
   }
 
   try {
@@ -98,7 +170,9 @@ export function collectSteamClientContext(): Partial<ActiveGameInfo> {
         ""
     ).trim();
     if (rp) meta.richPresence = rp.slice(0, 140);
-  } catch {}
+  } catch {
+    // Rich presence is best-effort telemetry.
+  }
 
   try {
     const perfState = w.SystemPerfStore?.msgState || w.SystemPerfStore || {};
@@ -116,7 +190,9 @@ export function collectSteamClientContext(): Partial<ActiveGameInfo> {
       if (sfMap[sf]) perf.scalingFilter = sfMap[sf];
     }
     if (Object.keys(perf).length > 0) meta.performance = perf;
-  } catch {}
+  } catch {
+    // Performance store shape varies across SteamOS channels.
+  }
 
   return meta;
 }
