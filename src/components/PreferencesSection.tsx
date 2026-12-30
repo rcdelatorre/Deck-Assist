@@ -107,7 +107,7 @@ export function PreferencesSection({
                 padding: "2px 8px",
                 minHeight: 22,
                 height: 22,
-                fontSize: 10.5,
+                fontSize: 11,
                 lineHeight: 1,
               }}
             >

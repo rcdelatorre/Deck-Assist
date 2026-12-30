@@ -61,7 +61,7 @@ function GuideCard({
           {title}
         </span>
         {badgeText && (
-          <span style={{ fontSize: 10.5, fontWeight: 600, color: badgeActive ? "#7DD3FC" : "#94A3B8" }}>
+          <span style={{ fontSize: 11, fontWeight: 600, color: badgeActive ? "#7DD3FC" : "#94A3B8" }}>
             {badgeText}
           </span>
         )}

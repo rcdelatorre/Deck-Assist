@@ -28,7 +28,7 @@ class VoiceSessionTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.store = SettingsStore(os.path.join(self.tmpdir.name, "settings.json"))
-        self.store.apply_update({"gemini_api_key": "AIzaSyFakeKeyForTests123"})
+        self.store.set_provider_key("gemini", "AIzaSyFakeKeyForTests123")
         self.history = ConversationHistory()
         self.steam = SteamContextResolver()
         self.live_ws = LiveWsPool(self.store.get_api_key, lambda: self.store.get_mic_sensitivity())
@@ -98,7 +98,7 @@ class VoiceFallbackParityTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.store = SettingsStore(os.path.join(self.tmpdir.name, "settings.json"))
-        self.store.apply_update({"gemini_api_key": "AIzaSyFakeKeyForTests123"})
+        self.store.set_provider_key("gemini", "AIzaSyFakeKeyForTests123")
         self.history = ConversationHistory()
         self.steam = SteamContextResolver()
         self.live_ws = LiveWsPool(self.store.get_api_key, lambda: self.store.get_mic_sensitivity())
@@ -405,7 +405,7 @@ class VoiceEndToEndEdgeTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.store = SettingsStore(os.path.join(self.tmpdir.name, "settings.json"))
-        self.store.apply_update({"gemini_api_key": "AIzaSyFakeKeyForTests123"})
+        self.store.set_provider_key("gemini", "AIzaSyFakeKeyForTests123")
         self.history = ConversationHistory()
         self.steam = SteamContextResolver()
         self.live_ws = LiveWsPool(self.store.get_api_key, lambda: self.store.get_mic_sensitivity())

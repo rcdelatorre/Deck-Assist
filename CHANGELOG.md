@@ -34,7 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Upgraded `public_http.py` `TtlCache` to LRU eviction (`OrderedDict`), explicitly rejected URL userinfo (`username`/`password`), and synced `DeckAssist/1.1.1` User-Agents across Python and TypeScript clients.
 
 ### UI/UX & Accessibility
-- Raised Deck QAM micro-copy floor from `9.5px`/`10px` to `11px` across `ResponseCard.tsx`, `ApiKeySection.tsx`, and `.da-context-card`.
+- Raised Deck QAM micro-copy floor from `9.5px`/`10px`/`10.5px` to `11px` across `ResponseCard.tsx`, `ApiKeySection.tsx`, `SteamContextCard.tsx`, `PreferencesSection.tsx`, `PreferencesGuideModal.tsx`, and `.da-context-card`.
 - Added `aria-live="polite"` on live transcript and thinking status regions, `role="alert"` on response error banners, 2-line wrapping on `contextBannerText`, and `prefers-reduced-motion` support.
 
 ### Tests

@@ -336,7 +336,7 @@ export function ApiKeySection({
                 }}
               >
                 <div>{activeSpec.setupInstructions}</div>
-                <div style={{ marginTop: 5, fontSize: 10.5, color: "#7DD3FC" }}>
+                <div style={{ marginTop: 5, fontSize: 11, color: "#7DD3FC" }}>
                   Setup link: {activeSpec.docsLabel}
                   {activeSpec.altDocsLabel ? ` · ${activeSpec.altDocsLabel}` : ""}
                 </div>
